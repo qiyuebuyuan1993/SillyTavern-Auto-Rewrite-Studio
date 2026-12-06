@@ -897,12 +897,14 @@ function captureAutomaticReply(id, type) {
 
 // Veridis can ask before dispatching automatic AI cleanup of this exact draft.
 function willAutoRewriteDraft(chat, messageIndex, message) {
-    if (!installed || running || !cycle?.eligible || !cycle.firstReply || cycle.attempted) return false;
+    if (!installed || running || !cycle?.eligible || cycle.attempted) return false;
     const ctx = getContext();
     const cfg = ctx.extensionSettings[KEY];
-    if (!cfg?.auto || ctx.chat !== chat || chatKey(ctx) !== cycle.key || messageIndex < cycle.startLength
+    if (!cfg?.auto || ctx.chat !== chat || chatKey(ctx) !== cycle.key
         || messageIndex !== chat.length - 1 || !message || chat[messageIndex] !== message
         || message.is_user || message.is_system || (pending && !matches(pending, ctx, false))) return false;
+    const attempt = { index: messageIndex, message, swipeId: message.swipe_id ?? 0 };
+    if (cycle.firstReply ? attempt.index < cycle.startLength : !isNewAutomaticDraft(attempt, cycle)) return false;
     if (cfg.rewriterApiPresetId && routing.describe(cfg).error) return false;
     return cfg.pipelineMode === 'dual' || Boolean(quickDrafts.get(cycle.key)?.text.trim() || composedFeedback(cfg).text);
 }

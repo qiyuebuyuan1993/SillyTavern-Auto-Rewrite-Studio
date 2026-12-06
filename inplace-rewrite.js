@@ -2,7 +2,8 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat } from './revisions.js';
+import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
+    rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
@@ -201,6 +202,19 @@ export function rememberStoppedInplace(job) {
         timing: clone(job.timing), automatic: job.automatic };
 }
 
+function captureSavedChat(ctx) {
+    return {
+        metadata: JSON.stringify(core.persistedChatMetadata()),
+        messages: Array.from(ctx.chat, message => JSON.stringify(message)),
+    };
+}
+
+function savedChatChanged(ctx, snapshot) {
+    return snapshot.metadata !== JSON.stringify(core.persistedChatMetadata())
+        || snapshot.messages.length !== ctx.chat.length
+        || snapshot.messages.some((saved, index) => saved !== JSON.stringify(ctx.chat[index]));
+}
+
 export async function commitInplace(job, result) {
     if (!ownsInplace(job)) throw new Error('聊天已变化，未覆盖新的聊天内容');
     const ctx = getContext();
@@ -246,22 +260,50 @@ export async function commitInplace(job, result) {
     if (ctx.chat.length > job.index + 1) ctx.chat.splice(job.index + 1);
     job.settled = true;
     clearInplacePrompts(job);
-    ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
-    await saveRewriteChat(ctx, job, 'save-rewrite');
+    const isCurrent = () => {
+        const active = getContext();
+        return keyOf(active) === job.key && active.chat === ctx.chat && active.chat[job.index] === job.source;
+    };
+    const addMessage = () => ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
+    // TT publishes the whole chat as one transaction. Include a proven removal
+    // in that transaction and save again only if the notification hooks changed it.
+    const removal = globalThis.__TAURITAVERN__ && typeof core.persistedChatMetadata === 'function'
+        && !core.isChatSaving && job.removeDraftAfterAutoRewrite
+        ? prepareDraftRemoval(job, job.source, draftInfo) : null;
+    let snapshot;
+    try {
+        if (removal) {
+            applyDraftRemoval(ctx, job.source, removal);
+            snapshot = captureSavedChat(ctx);
+        } else {
+            addMessage();
+        }
+        await saveRewriteChat(ctx, job, removal ? 'save-rewrite-and-remove-draft' : 'save-rewrite');
+    } catch (error) {
+        if (removal) rollbackDraftRemoval(job.source, removal);
+        throw error;
+    }
+    if (removal) markDraftRemovalSaved(job, removal);
     const displayStartedAt = performance.now();
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (!isCurrent()) return;
+    if (removal) addMessage();
     if (typeof core.finalizeMessageContent === 'function') {
         await core.finalizeMessageContent(job.index);
-        if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+        if (!isCurrent()) return;
     }
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (!isCurrent()) return;
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (!isCurrent()) return;
+    if (removal) {
+        await notifyDraftRemoval(ctx, job, job.source, removal, false);
+        if (!isCurrent()) return;
+    }
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
     job.recordSaveStep?.('render-and-notify', displayStartedAt);
-    await saveCompletedRewrite(ctx, job, job.source, draftInfo);
+    if (!removal) await saveCompletedRewrite(ctx, job, job.source, draftInfo);
+    else if (savedChatChanged(ctx, snapshot)) await saveRewriteChat(ctx, job, 'save-final-swipes');
 }
 
 export async function restoreInplace(job) {

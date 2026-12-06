@@ -162,28 +162,28 @@ export async function saveRewriteChat(ctx, job, step) {
     finally { job.recordSaveStep?.(step, startedAt); }
 }
 
-export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
+export function prepareDraftRemoval(job, message, draftInfo) {
     const removed = job.attempt.swipeId;
     const current = message.swipe_id;
     const revision = message.extra?.[REVISION];
     const text = message.mes?.trim();
-    // The new version was saved before listeners ran. Only remove the exact draft slot
-    // assembled in this transaction, even when another version has identical text.
+    // Only remove the exact draft slot assembled in this transaction, even when
+    // another version has identical text.
     if (!job.removeDraftAfterAutoRewrite) {
         job.draftCleanupResult = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
-        return saveRewriteChat(ctx, job, 'save-final-swipes');
+        return null;
     }
     if (job.stopRequested || job.cancelled) {
         job.draftCleanupResult = 'stopped';
-        return saveRewriteChat(ctx, job, 'save-final-swipes');
+        return null;
     }
     if (!(removed < current) || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...') {
         job.draftCleanupResult = 'rewrite-target-changed';
-        return saveRewriteChat(ctx, job, 'save-final-swipes');
+        return null;
     }
     if (message.swipe_info?.[removed] !== draftInfo || message.swipes?.[removed] !== job.attempt.text) {
         job.draftCleanupResult = 'draft-changed';
-        return saveRewriteChat(ctx, job, 'save-final-swipes');
+        return null;
     }
     const previous = { swipes: message.swipes, swipe_info: message.swipe_info, swipe_id: current, extra: message.extra };
     const removedHash = fingerprint(job.attempt.text);
@@ -205,27 +205,34 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
         next.variables = [...message.variables];
         next.variables.splice(removed, 1);
     }
-    Object.assign(message, next);
+    return { removed, previous, next };
+}
+
+export function applyDraftRemoval(ctx, message, removal) {
+    Object.assign(message, removal.next);
     if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
-    try {
-        await saveRewriteChat(ctx, job, 'save-draft-removal');
-    } catch (error) {
-        if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) Object.assign(message, previous);
-        job.draftRemovalFailed = true;
-        job.draftCleanupResult = 'save-failed';
-        console.warn('[Auto Rewrite] Could not save removal of the initial reply swipe:', error);
-        return;
+}
+
+export function rollbackDraftRemoval(message, { next, previous }) {
+    if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) {
+        Object.assign(message, previous);
     }
+}
+
+export function markDraftRemovalSaved(job, { removed }) {
     job.draftRemoved = true;
     job.draftCleanupResult = 'removed';
     shiftCritiqueCacheAfterSwipeDeletion({ chatKey: job.key, floorIndex: job.index, swipeId: removed });
+}
+
+export async function notifyDraftRemoval(ctx, job, message, { removed, next }, render = true) {
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
     const displayStartedAt = performance.now();
     const deletionEvent = ctx.eventTypes.MESSAGE_SWIPE_DELETED;
     if (deletionEvent) {
         await ctx.eventSource.emit(deletionEvent, { messageId: job.index, swipeId: removed, newSwipeId: next.swipe_id });
     }
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
+    if (!render || keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
     if (globalThis.__TAURITAVERN__ && typeof core.finalizeMessageContent === 'function') {
         // TT prepares the displayed content per swipe ID, so a counter update cannot finish it.
         if (message.swipe_id === next.swipe_id && document.querySelector(`#chat > .mes[mesid="${job.index}"]`)) {
@@ -241,6 +248,23 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
         ctx.addOneMessage(message, { type: 'swipe', forceId: job.index, scroll: false });
     }
     job.recordSaveStep?.('render-after-draft-removal', displayStartedAt);
+}
+
+export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
+    const removal = prepareDraftRemoval(job, message, draftInfo);
+    if (!removal) return saveRewriteChat(ctx, job, 'save-final-swipes');
+    applyDraftRemoval(ctx, message, removal);
+    try {
+        await saveRewriteChat(ctx, job, 'save-draft-removal');
+    } catch (error) {
+        rollbackDraftRemoval(message, removal);
+        job.draftRemovalFailed = true;
+        job.draftCleanupResult = 'save-failed';
+        console.warn('[Auto Rewrite] Could not save removal of the initial reply swipe:', error);
+        return;
+    }
+    markDraftRemovalSaved(job, removal);
+    await notifyDraftRemoval(ctx, job, message, removal);
 }
 
 export async function collapse(job, result) {
