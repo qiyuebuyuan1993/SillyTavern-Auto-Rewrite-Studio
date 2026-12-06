@@ -914,6 +914,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
+    const turnUser = isDual ? null : ctx.chat[findTurnUserInput(ctx.chat, attempt.index).index];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
@@ -936,6 +937,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         criticModel: '',
         criticElapsedMs: 0,
         feedbackSummary: feedback,
+        turnUserInput: !turnUser?.extra?.[TEMP] && turnUser?.mes?.trim() ? turnUser.mes : '',
         extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
         extraInjectionKeys: [],
         extraPromptArmed: false,
