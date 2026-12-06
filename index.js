@@ -46,6 +46,15 @@ import {
 import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
+    createStudioDiagnostics,
+    describeStudioConfig,
+    describeStudioError,
+    describeStudioGeneration,
+    describeStudioStatus,
+    readStudioFloorDiagnostic,
+} from './src/studio-diagnostics.js';
+import { CURRENT_VERSION } from './src/updater.js';
+import {
     DEFAULT_FEEDBACK,
     DEFAULT_FEEDBACK_NAME,
     EXTENDED_FEEDBACK,
@@ -68,6 +77,8 @@ let storyOracleBridge;
 let sequence = 0;
 let mvuReadyAt = 0;
 let status = '等待下一次生成';
+let diagnosticStatus = 'idle';
+const diagnostics = createStudioDiagnostics();
 const subscriptions = [];
 const quickDrafts = new Map();
 const routing = createModelRouting();
@@ -359,7 +370,78 @@ function knotsRewriteBlocker(ctx, messageId, message) {
 
 function setStatus(text) {
     status = text;
+    const code = describeStudioStatus(text);
+    if (code) {
+        diagnosticStatus = code;
+        diagnostics.record('status', { floor: running?.index ?? pending?.index ?? null, code });
+    }
     ui?.refresh();
+}
+
+async function readDiagnostics(floorIndex) {
+    const ctx = getContext();
+    const key = chatKey(ctx);
+    const index = Number.isInteger(floorIndex) && floorIndex >= 0 ? floorIndex
+        : running?.index ?? pending?.index ?? ctx.chat.findLastIndex(message => message && !message.is_user && !message.is_system);
+    let message = ctx.chat[index];
+    let swipeReadError = null;
+    if (message?.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
+        try { await core.hydrateChatMessageSwipes(index); }
+        catch (error) { swipeReadError = describeStudioError(error); }
+        if (chatKey() !== key || ctx.chat[index] !== message) {
+            message = null;
+            swipeReadError = { kind: 'target-changed' };
+        }
+    }
+    const current = getContext();
+    const inChat = chatKey(current) === key;
+    const task = inChat && running?.key === key ? running : null;
+    const queued = inChat && pending?.key === key ? pending : null;
+    const generation = inChat && cycle?.key === key ? cycle : null;
+    return {
+        formatVersion: 1,
+        studioVersion: CURRENT_VERSION,
+        capturedAt: new Date().toISOString(),
+        host: {
+            platform: globalThis.__TAURITAVERN__ ? 'TT' : 'SillyTavern',
+            chatCompletion: current.mainApi === 'openai',
+            singleChat: isSingleChat(current),
+            chatSaving: Boolean(core.isChatSaving),
+            generating: Boolean(core.is_send_press),
+            composerBusy: composerBusy(),
+            generationIdleApi: typeof core.waitForGenerationIdle === 'function',
+            messageWriteCoordinator: globalThis[Symbol.for('st.message-write-coordinator.v1')]?.version === 1,
+            knotsBridge: typeof globalThis.qqj_v3_public_bridge_v1?.getStudioRewriteBlocker === 'function',
+            knotsBusyUi: Boolean(knotsBusyReason()),
+            mvuBusy: mvuBusy(),
+        },
+        config: describeStudioConfig(current.extensionSettings?.[KEY] ?? {}),
+        runtime: {
+            status: diagnosticStatus,
+            generation: generation ? { type: describeStudioGeneration(generation.type), eligible: generation.eligible,
+                detectedNewPage: Number.isInteger(generation.newSwipeId) ? generation.newSwipeId + 1 : null,
+                attempted: generation.attempted } : null,
+            queued: queued ? { floor: queued.index, sourcePage: queued.swipeId + 1, draftProven: queued.removableDraft,
+                waiting: describeStudioStatus(queued.waitReason), writesSettled: Boolean(queued.writesSettled) } : null,
+            active: task ? { floor: task.index, sourcePage: task.attempt.swipeId + 1, automatic: task.automatic,
+                stage: task.stage, path: task.inplace ? 'native-swipe' : task.feedback ? 'feedback-turn' : 'preparing',
+                replyReceived: Boolean(task.replyReceived), cleanup: task.draftCleanupResult ?? null } : null,
+        },
+        floor: readStudioFloorDiagnostic(message, index, REVISION),
+        ...(swipeReadError ? { swipeReadError } : {}),
+        events: diagnostics.list(),
+    };
+}
+
+async function diagnoseOperation(event, run) {
+    try {
+        const result = await run();
+        diagnostics.record(event, { result: 'ok' });
+        return result;
+    } catch (error) {
+        diagnostics.record(event, { result: 'failed', error: describeStudioError(error) });
+        throw error;
+    }
 }
 
 function clearPending() {
@@ -712,7 +794,9 @@ function drainQueue() {
         setStatus('聊天或回复已变化，已取消本次自动重写');
         return;
     }
-    if (rewriteBlocker(ctx) || composerBusy()) {
+    const blockedBy = rewriteBlocker(ctx);
+    if (blockedBy || composerBusy()) {
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: blockedBy ? describeStudioStatus(blockedBy) : 'composer' });
         ui?.refresh();
         scheduler?.retry();
         return;
@@ -728,6 +812,7 @@ function drainQueue() {
             queue();
         }).catch(error => {
             if (pending !== attempt) return;
+            diagnostics.record('draft-save-failed', { floor: attempt.index, error: describeStudioError(error) });
             clearPending();
             setStatus(`未能确认初稿已保存：${error?.message || error}`);
         });
@@ -736,6 +821,7 @@ function drainQueue() {
     const knotsBlocker = knotsRewriteBlocker(ctx, attempt.index, attempt.message) ?? knotsBusyReason();
     if (knotsBlocker) {
         attempt.waitReason = knotsBlocker;
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-memory' });
         ui?.refresh();
         scheduler?.retry(500);
         return;
@@ -753,6 +839,7 @@ async function waitForReplyWrites(ctx, attempt) {
     // TT can emit GENERATION_ENDED before final rendering and saving the reply.
     if (typeof core.waitForGenerationIdle === 'function') {
         attempt.waitReason = '等待酒馆完成首轮生成';
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-host-generation' });
         ui?.refresh();
     }
     await core.waitForGenerationIdle?.();
@@ -762,6 +849,7 @@ async function waitForReplyWrites(ctx, attempt) {
     // extensions that write from the host's awaited message events.
     if (writes?.version === 1) {
         attempt.waitReason = '等待其他插件完成消息写入';
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-plugin-write' });
         ui?.refresh();
         await writes.run(ctx.chat, 'auto-rewrite-studio', () => {});
     }
@@ -785,6 +873,7 @@ function captureAutomaticReply(id, type) {
     const stream = ctx.streamingProcessor;
     if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
     pending = { ...attempt, cycleId: cycle.id, removableDraft: isNewAutomaticDraft(attempt, cycle) };
+    diagnostics.record('queued', { floor: attempt.index, sourcePage: attempt.swipeId + 1, draftProven: pending.removableDraft });
     cycle.notice ??= beginNotice();
     ui?.refresh();
     queue();
@@ -841,6 +930,7 @@ async function notifySavedRewrite(ctx, job) {
     await ctx.eventSource.emit('auto-rewrite-studio:rewrite-saved', {
         chat: ctx.chat, messageId: job.index, message, swipeId: message.swipe_id, revisionId: revision.id,
     });
+    diagnostics.record('rewrite-handoff', { floor: job.index, page: message.swipe_id + 1 });
 }
 
 function stoppedReply(job) {
@@ -896,10 +986,18 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         ui?.openWorkbench?.('library');
         return;
     }
-    if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+    const targetMatches = matches(attempt, ctx);
+    const blockedBy = targetMatches ? rewriteBlocker(ctx) : '';
+    if (!targetMatches || blockedBy || composerBusy()) {
+        diagnostics.record('rewrite-skipped', { floor: attempt.index,
+            reason: !targetMatches ? 'target-changed' : blockedBy ? describeStudioStatus(blockedBy) : 'composer' });
+        notice?.finish(false);
+        return;
+    }
 
     if (attempt.message.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
         const loaded = await core.hydrateChatMessageSwipes(attempt.index).catch(error => {
+            diagnostics.record('swipe-load-failed', { floor: attempt.index, error: describeStudioError(error) });
             console.error('[Auto Rewrite] Load swipe versions', error);
             setStatus('无法加载当前楼层的滑动版本，已暂缓重写');
             return false;
@@ -916,6 +1014,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     const isDual = cfg.pipelineMode === 'dual';
     const turnUser = isDual ? null : ctx.chat[findTurnUserInput(ctx.chat, attempt.index).index];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
+    const draftCleanupRequested = Boolean(cfg.removeDraftAfterAutoRewrite && automatic);
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key,
@@ -928,7 +1027,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         savedOnlyCancel: false,
         generating: false,
         automatic,
-        removeDraftAfterAutoRewrite: cfg.removeDraftAfterAutoRewrite && automatic && attempt.removableDraft === true,
+        draftCleanupRequested,
+        removeDraftAfterAutoRewrite: draftCleanupRequested && attempt.removableDraft === true,
         pipelineMode: isDual ? 'dual' : 'unified',
         stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
         reusedCritique: reuseRequested,
@@ -949,6 +1049,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         },
     };
     running = job;
+    diagnostics.record('rewrite-started', { floor: job.index, sourcePage: attempt.swipeId + 1, automatic,
+        stage: job.stage, draftCleanupRequested, draftProven: attempt.removableDraft === true });
 
     try {
         let finalFeedbackToRewriter = feedback;
@@ -1159,7 +1261,10 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             return job.inplace ? commitInplace(job, last) : collapse(job, last);
         });
         job.completed = true;
-        void notifySavedRewrite(ctx, job).catch(error => console.warn('[Auto Rewrite] Saved rewrite notification', error));
+        void notifySavedRewrite(ctx, job).catch(error => {
+            diagnostics.record('rewrite-handoff-failed', { floor: job.index, error: describeStudioError(error) });
+            console.warn('[Auto Rewrite] Saved rewrite notification', error);
+        });
         if (isDual && job.critiqueSaved && !job.draftRemoved) {
             markCritiqueStage2Result({
                 chatKey: job.key,
@@ -1215,6 +1320,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             }, job.mvuDeferred ? 450 : 200);
         }
     } catch (error) {
+        diagnostics.record('rewrite-failed', { floor: job.index, stage: job.stage,
+            status: diagnosticStatus, error: describeStudioError(error) });
         job.timing.finishedAt ??= Date.now();
         if (isDual && job.critiqueSaved && !job.savedOnlyCancel && !job.completed) {
             markCritiqueStage2Result({
@@ -1257,6 +1364,11 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         if (!job.cancelled) console.error('[Auto Rewrite]', error);
     } finally {
+        if (chatKey() === job.key) {
+            diagnostics.record('rewrite-ended', { floor: job.index,
+                result: job.completed ? 'saved' : job.cancelled ? 'cancelled' : 'incomplete',
+                stopped: Boolean(job.stopRequested), cleanup: job.draftCleanupResult ?? null });
+        }
         job.criticAbort?.abort();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);
@@ -1349,6 +1461,8 @@ export function enable() {
         getStoryOracleStatus: () => inspectStoryOracleStatus(getContext()),
         getMultiVersionFloors,
         getRevisionHistory,
+        readDiagnostics,
+        onDiagnosticError: (event, error) => diagnostics.record(event, { error: describeStudioError(error) }),
         savePromptSnapshot,
         restorePromptSnapshot,
         onVersions: openVersions,
@@ -1363,10 +1477,10 @@ export function enable() {
         onRoute: value => { Object.assign(settings(), value); saveSettings(); },
         getPresetRouting: () => presetRouting.describe(settings()),
         onPresetRoute: value => { Object.assign(settings(), value); saveSettings(); },
-        onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),
+        onRefreshModels: signal => diagnoseOperation('rewriter-models', () => routing.refreshModels({ ...settings() }, signal)),
         onMainProfile: id => { routing.setMainProfile(id); ui?.sync(); ui?.refresh(); },
         onMainModel: model => { routing.setMainModel(model); ui?.sync(); ui?.refresh(); },
-        onRefreshMainModels: signal => routing.refreshModels({ profileId: '', model: '' }, signal),
+        onRefreshMainModels: signal => diagnoseOperation('host-models', () => routing.refreshModels({ profileId: '', model: '' }, signal)),
         onMutation: () => markStaging(running),
         onAuto: value => {
             settings().auto = value;
@@ -1526,6 +1640,8 @@ export function enable() {
             attempted: false,
             eligible: [undefined, null, '', 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(ctx),
         };
+        diagnostics.record('host-generation', { type: describeStudioGeneration(type),
+            eligible: cycle.eligible, auto: Boolean(settings().auto) });
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
@@ -1615,6 +1731,7 @@ export function enable() {
         events.CONNECTION_PROFILE_LOADED,
     ]) {
         subscribe(type, () => {
+            if (type === events.CHAT_CHANGED) diagnostics.reset();
             clearPending();
             cycle = null;
             if (running) {

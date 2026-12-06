@@ -139,6 +139,7 @@ function renderWorkbenchMarkup() {
               <div class="rw-brand-line">
                 <span class="rw-brand-title">墨韵审校 · 正文重写工作台</span>
                 <button type="button" class="rw-update-chip" id="rw_update_btn" title="点击检查并一键更新插件">v${VERSION} ↻</button>
+                <button type="button" class="rw-update-chip" id="rw_diagnostics_btn" aria-controls="rw_diagnostics_panel" aria-expanded="false">诊断</button>
               </div>
               <div class="rw-brand-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
             </div>
@@ -174,6 +175,17 @@ function renderWorkbenchMarkup() {
       </header>
 
       <main class="rw-body">
+          <section class="rw-card" id="rw_diagnostics_panel" hidden aria-labelledby="rw_diagnostics_title">
+            <div class="rw-card-head">
+              <div class="rw-card-title" id="rw_diagnostics_title">状态诊断</div>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_diagnostics_refresh">刷新状态</button>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_diagnostics_copy" disabled>复制状态诊断</button>
+              </div>
+            </div>
+            <p class="rw-card-desc" id="rw_diagnostics_status" role="status"></p>
+            <textarea id="rw_diagnostics_output" class="rw-textarea" rows="8" readonly aria-label="诊断代码"></textarea>
+          </section>
           <!-- TAB 1: 概览 -->
           <section class="rw-page is-active" data-page="overview">
             <!-- 奶人模式极简主页 -->
@@ -315,8 +327,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.1-tt.2</strong> 工作台新增状态诊断，可复制排队、模型连接、联动、保存及当前楼层滑动页记录。诊断代码只显示状态和编号。</p>
                 <p><strong>5.2.1-tt.1</strong> 一体化重写会单独带上本轮玩家原话，提示模型保留否定、疑问和未作出的决定。</p>
-                <p><strong>5.2.1 · TT 联用版</strong> 支持重写专用 API 预设、自动重写排队提示、千千结与词汇映射联动，以及按需删除本轮初稿。</p>
               </div>
             </details>
           </section>
@@ -1004,6 +1016,8 @@ export function createWorkbenchUI({
     getStoryOracleStatus,
     getMultiVersionFloors,
     getRevisionHistory,
+    readDiagnostics,
+    onDiagnosticError,
     savePromptSnapshot,
     restorePromptSnapshot,
     onVersions,
@@ -1029,6 +1043,7 @@ export function createWorkbenchUI({
     let shadowRoot = null;
     let isOpen = false;
     let activeTab = 'overview';
+    let diagnosticRead = 0;
     let disposed = false;
     let pressedOnOverlay = false;
 
@@ -1211,6 +1226,7 @@ export function createWorkbenchUI({
 
     function closeWorkbench() {
         isOpen = false;
+        setDiagnosticsOpen(false);
         syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
@@ -2024,6 +2040,7 @@ export function createWorkbenchUI({
             if (applyBtn && res.nextAdvice) applyBtn.style.display = '';
             if (labBtn) labBtn.style.display = '';
         } catch (err) {
+            onDiagnosticError?.('analysis-failed', err);
             if (outEl) outEl.innerHTML = `<div class="rw-empty" style="color:var(--rw-danger);">AI 对比失败：${escapeHtml(err.message)}</div>`;
             globalThis.toastr?.error(`AI 对比失败：${err.message}`);
         } finally {
@@ -2203,6 +2220,7 @@ export function createWorkbenchUI({
             }
             globalThis.toastr?.success(`提示词优化草案已生成 (${formatDuration(res.elapsedMs)})`);
         } catch (err) {
+            onDiagnosticError?.('prompt-optimization-failed', err);
             globalThis.toastr?.error(`提示词优化失败：${err.message}`);
         } finally {
             labState.abort = null;
@@ -2475,6 +2493,43 @@ export function createWorkbenchUI({
     }
 
     // ========== BIND ALL WORKBENCH EVENTS ==========
+    function setDiagnosticsOpen(open) {
+        const panel = q('rw_diagnostics_panel');
+        if (!panel) return;
+        panel.hidden = !open;
+        q('rw_diagnostics_btn')?.setAttribute('aria-expanded', String(open));
+        if (open) {
+            panel.scrollIntoView?.({ block: 'nearest' });
+            void refreshDiagnostics();
+        } else {
+            diagnosticRead++;
+        }
+    }
+
+    async function refreshDiagnostics() {
+        const currentRead = ++diagnosticRead;
+        const output = q('rw_diagnostics_output');
+        const copy = q('rw_diagnostics_copy');
+        const label = q('rw_diagnostics_status');
+        if (!output || !copy || !label) return;
+        output.value = '';
+        copy.disabled = true;
+        label.textContent = '正在读取状态…';
+        try {
+            const data = await readDiagnostics(activeTab === 'diff' ? diffState.floorIndex : null);
+            if (currentRead !== diagnosticRead) return;
+            output.value = JSON.stringify(data, null, 2);
+            copy.disabled = false;
+            label.textContent = data.floor
+                ? '已读取现场状态和第 ' + data.floor.floor + ' 楼的版本。'
+                : '已读取现场状态。';
+        } catch (error) {
+            if (currentRead !== diagnosticRead) return;
+            onDiagnosticError?.('diagnostic-failed', error);
+            label.textContent = '读取状态失败，请刷新诊断后重试。';
+        }
+    }
+
     function bindWorkbenchEvents() {
         const on = (id, evt, fn) => q(id)?.addEventListener(evt, fn);
 
@@ -2586,6 +2641,21 @@ export function createWorkbenchUI({
         on('rw_ui_auto_update', 'change', e => {
             getSettings().ui.autoCheckUpdate = e.target.checked;
             saveSettings();
+        });
+        on('rw_diagnostics_btn', 'click', () => setDiagnosticsOpen(Boolean(q('rw_diagnostics_panel')?.hidden)));
+        on('rw_diagnostics_refresh', 'click', () => void refreshDiagnostics());
+        on('rw_diagnostics_copy', 'click', async () => {
+            const output = q('rw_diagnostics_output');
+            if (!output?.value) return;
+            const label = q('rw_diagnostics_status');
+            try {
+                await navigator.clipboard.writeText(output.value);
+                label.textContent = '已复制状态诊断。';
+            } catch {
+                output.focus();
+                output.select();
+                label.textContent = '已选中诊断代码，可以按 Ctrl+C 复制。';
+            }
         });
         on('rw_update_btn', 'click', () => void handleUpdateButtonClick());
         on('rw_ui_update_btn', 'click', () => void handleUpdateButtonClick());
@@ -2881,6 +2951,7 @@ export function createWorkbenchUI({
                 if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
                 globalThis.toastr?.success(`成功拉取 ${models.length} 个审稿可用模型`);
             } catch (err) {
+                onDiagnosticError?.('critic-models-failed', err);
                 globalThis.toastr?.error(err.message);
             } finally {
                 btn.disabled = false;
@@ -2896,6 +2967,7 @@ export function createWorkbenchUI({
                 const res = await testAuxConnection(getSettings().critic, '审稿模型连通测试');
                 globalThis.toastr?.success(`审稿模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
             } catch (err) {
+                onDiagnosticError?.('critic-connection-failed', err);
                 globalThis.toastr?.error(`审稿模型测试失败：${err.message}`);
             } finally {
                 btn.disabled = false;
@@ -3134,6 +3206,7 @@ export function createWorkbenchUI({
                 if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
                 globalThis.toastr?.success(`成功拉取 ${models.length} 个分析模型`);
             } catch (err) {
+                onDiagnosticError?.('analyzer-models-failed', err);
                 globalThis.toastr?.error(err.message);
             } finally {
                 btn.disabled = false;
@@ -3147,6 +3220,7 @@ export function createWorkbenchUI({
                 const res = await testAuxConnection(resolveAnalyzerConfig(getSettings()), '分析模型连通测试');
                 globalThis.toastr?.success(`分析模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
             } catch (err) {
+                onDiagnosticError?.('analyzer-connection-failed', err);
                 globalThis.toastr?.error(`分析模型测试失败：${err.message}`);
             } finally {
                 btn.disabled = false;
@@ -3744,6 +3818,7 @@ export function createWorkbenchUI({
             renderUpdateBadge();
         }
 
+        if (!check.ok) onDiagnosticError?.('update-check-failed', new Error(check.error || '更新检查失败'));
         if (check.ok && check.hasUpdate) {
             latestRemoteVersion = check.remoteVersion;
             renderUpdateBadge();

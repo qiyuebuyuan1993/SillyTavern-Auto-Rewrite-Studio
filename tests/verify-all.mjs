@@ -15,6 +15,7 @@ registerHooks({
 });
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
+import { createStudioDiagnostics, describeStudioConfig, describeStudioError, describeStudioStatus, readStudioFloorDiagnostic } from '../src/studio-diagnostics.js';
 import { escapeHtml, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
@@ -176,6 +177,47 @@ test('ai-analyzer parser extracts <next_advice>, <diagnosis>, <optimized_prompt>
 });
 
 console.log('\n4) Extension Packaging & Relative Import Depth Integrity');
+test('Studio diagnostics keep the current floor provenance and omit text, prompts and credentials', () => {
+    const key = 'auto_rewrite_revision';
+    const old = { id: 'rewrite-old-1', rewrittenSwipe: 0 };
+    const final = { id: 'rewrite-new-2', rewrittenSwipe: 2, sourceSwipe: 1, critique: 'private-critique' };
+    const message = { swipes: ['private-old', 'private-draft', 'private-final'], swipe_id: 2,
+        swipe_info: [{ extra: { [key]: old } }, { extra: { [key]: structuredClone(old) } }],
+        extra: { [key]: final }, mes: 'private-chat' };
+    const floor = readStudioFloorDiagnostic(message, 1505, key);
+    assert.deepEqual(floor.pages, [
+        { page: 1, revisionId: 'rewrite-old-1', recordedPage: 1, sourcePage: null },
+        { page: 2, revisionId: 'rewrite-old-1', recordedPage: 1, sourcePage: null },
+        { page: 3, revisionId: 'rewrite-new-2', recordedPage: 3, sourcePage: 2 },
+    ]);
+    const config = describeStudioConfig({
+        auto: true, pipelineMode: 'dual',
+        rewriterApiPresetId: 'custom-test',
+        rewriterApiPresets: [{ id: 'custom-test', url: 'https://private-host.invalid', key: 'private-key', model: 'private-model' }],
+        critic: { apiMode: 'custom_openai', systemPrompt: 'private-prompt', customApi: { url: 'https://private-critic.invalid' } },
+    });
+    assert.equal(config.rewriter.route, 'plugin-preset');
+    assert.equal(config.rewriter.keyConfigured, true);
+    assert.equal(config.critic.mode, 'custom_openai');
+    const error = describeStudioError({ message: 'HTTP 429 https://private-host.invalid private-key' });
+    assert.deepEqual(error, { kind: 'http', httpStatus: 429 });
+    assert.equal(describeStudioStatus('重写稿已收到 · 等待千千结处理记忆'), 'waiting-memory-to-save');
+    assert.doesNotMatch(JSON.stringify({ floor, config, error }), /private|custom-test/);
+});
+
+test('Studio diagnostics deduplicate unchanged retries, cap the session log and clear on demand', () => {
+    const diagnostic = createStudioDiagnostics();
+    diagnostic.record('queue-wait', { floor: 1, reason: 'waiting-memory' });
+    diagnostic.record('queue-wait', { floor: 1, reason: 'waiting-memory' });
+    assert.equal(diagnostic.list().length, 1);
+    for (let floor = 0; floor < 45; floor++) diagnostic.record('queued', { floor });
+    assert.equal(diagnostic.list().length, 40);
+    assert.equal(diagnostic.list().at(0).floor, 5);
+    assert.equal(diagnostic.list().at(-1).floor, 44);
+    diagnostic.reset();
+    assert.deepEqual(diagnostic.list(), []);
+});
+
 test('manifest.json fields & referenced files exist', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
     assert.equal(manifest.js, 'index.js');

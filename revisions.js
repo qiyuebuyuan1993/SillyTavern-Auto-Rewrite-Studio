@@ -163,9 +163,20 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     const text = message.mes?.trim();
     // The new version was saved before listeners ran. Only remove the exact draft slot
     // assembled in this transaction, even when another version has identical text.
-    if (!job.removeDraftAfterAutoRewrite || job.stopRequested || job.cancelled || !(removed < current)
-        || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...'
-        || message.swipe_info?.[removed] !== draftInfo || message.swipes?.[removed] !== job.attempt.text) {
+    if (!job.removeDraftAfterAutoRewrite) {
+        job.draftCleanupResult = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
+        return ctx.saveChat();
+    }
+    if (job.stopRequested || job.cancelled) {
+        job.draftCleanupResult = 'stopped';
+        return ctx.saveChat();
+    }
+    if (!(removed < current) || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...') {
+        job.draftCleanupResult = 'rewrite-target-changed';
+        return ctx.saveChat();
+    }
+    if (message.swipe_info?.[removed] !== draftInfo || message.swipes?.[removed] !== job.attempt.text) {
+        job.draftCleanupResult = 'draft-changed';
         return ctx.saveChat();
     }
     const previous = { swipes: message.swipes, swipe_info: message.swipe_info, swipe_id: current, extra: message.extra };
@@ -195,10 +206,12 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     } catch (error) {
         if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) Object.assign(message, previous);
         job.draftRemovalFailed = true;
+        job.draftCleanupResult = 'save-failed';
         console.warn('[Auto Rewrite] Could not save removal of the initial reply swipe:', error);
         return;
     }
     job.draftRemoved = true;
+    job.draftCleanupResult = 'removed';
     shiftCritiqueCacheAfterSwipeDeletion({ chatKey: job.key, floorIndex: job.index, swipeId: removed });
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
     const deletionEvent = ctx.eventTypes.MESSAGE_SWIPE_DELETED;
