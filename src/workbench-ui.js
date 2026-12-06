@@ -184,7 +184,6 @@ function renderWorkbenchMarkup() {
               </div>
             </div>
             <p class="rw-card-desc" id="rw_diagnostics_status" role="status"></p>
-            <textarea id="rw_diagnostics_output" class="rw-textarea" rows="8" readonly aria-label="诊断代码"></textarea>
           </section>
           <!-- TAB 1: 概览 -->
           <section class="rw-page is-active" data-page="overview">
@@ -327,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
-                <p><strong>5.2.1-tt.2</strong> 工作台新增状态诊断，可复制排队、模型连接、联动、保存及当前楼层滑动页记录。诊断代码只显示状态和编号。</p>
-                <p><strong>5.2.1-tt.1</strong> 一体化重写会单独带上本轮玩家原话，提示模型保留否定、疑问和未作出的决定。</p>
+                <p><strong>5.2.1-tt.4</strong> TT 常规生成下，两种 API 共用同楼重写流程，照常使用对话补全预设和插件联动。配套新版千千结可直接带入本轮首稿的有效召回材料。诊断可查看回执复用结果。TT Agent 模式下，独立 API 使用兼容入口。</p>
+                <p><strong>5.2.1-tt.3</strong> 联用新版千千结时，自动重写优先于尚未开始删除的旧版本清理。工作台打开时位于构画浮窗上方。状态诊断直接复制，保存分段耗时可随诊断一起查看。</p>
               </div>
             </details>
           </section>
@@ -1044,6 +1043,7 @@ export function createWorkbenchUI({
     let isOpen = false;
     let activeTab = 'overview';
     let diagnosticRead = 0;
+    let diagnosticText = '';
     let disposed = false;
     let pressedOnOverlay = false;
 
@@ -1213,6 +1213,7 @@ export function createWorkbenchUI({
             diffState.targetSwipe = opts.targetSwipe ?? null;
         }
         isOpen = true;
+        shadowRoot.host.setAttribute('data-workbench-open', '');
         syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
@@ -1226,6 +1227,7 @@ export function createWorkbenchUI({
 
     function closeWorkbench() {
         isOpen = false;
+        shadowRoot?.host.removeAttribute('data-workbench-open');
         setDiagnosticsOpen(false);
         syncVisualViewportVars();
         const overlay = q('rw_overlay');
@@ -2503,22 +2505,22 @@ export function createWorkbenchUI({
             void refreshDiagnostics();
         } else {
             diagnosticRead++;
+            diagnosticText = '';
         }
     }
 
     async function refreshDiagnostics() {
         const currentRead = ++diagnosticRead;
-        const output = q('rw_diagnostics_output');
         const copy = q('rw_diagnostics_copy');
         const label = q('rw_diagnostics_status');
-        if (!output || !copy || !label) return;
-        output.value = '';
+        if (!copy || !label) return;
+        diagnosticText = '';
         copy.disabled = true;
         label.textContent = '正在读取状态…';
         try {
             const data = await readDiagnostics(activeTab === 'diff' ? diffState.floorIndex : null);
             if (currentRead !== diagnosticRead) return;
-            output.value = JSON.stringify(data, null, 2);
+            diagnosticText = JSON.stringify(data, null, 2);
             copy.disabled = false;
             label.textContent = data.floor
                 ? '已读取现场状态和第 ' + data.floor.floor + ' 楼的版本。'
@@ -2645,17 +2647,18 @@ export function createWorkbenchUI({
         on('rw_diagnostics_btn', 'click', () => setDiagnosticsOpen(Boolean(q('rw_diagnostics_panel')?.hidden)));
         on('rw_diagnostics_refresh', 'click', () => void refreshDiagnostics());
         on('rw_diagnostics_copy', 'click', async () => {
-            const output = q('rw_diagnostics_output');
-            if (!output?.value) return;
+            if (!diagnosticText) return;
+            const currentRead = diagnosticRead;
             const label = q('rw_diagnostics_status');
             try {
-                await navigator.clipboard.writeText(output.value);
-                label.textContent = '已复制状态诊断。';
+                await navigator.clipboard.writeText(diagnosticText);
             } catch {
-                output.focus();
-                output.select();
-                label.textContent = '已选中诊断代码，可以按 Ctrl+C 复制。';
+                if (currentRead === diagnosticRead) label.textContent = '复制失败，请允许剪贴板访问后重试。';
+                return;
             }
+            if (currentRead !== diagnosticRead || disposed) return;
+            label.textContent = '已复制状态诊断。';
+            globalThis.toastr?.success?.('已复制');
         });
         on('rw_update_btn', 'click', () => void handleUpdateButtonClick());
         on('rw_ui_update_btn', 'click', () => void handleUpdateButtonClick());
@@ -4143,6 +4146,8 @@ export function createWorkbenchUI({
 
     function dispose() {
         disposed = true;
+        diagnosticRead++;
+        diagnosticText = '';
         diffState.aiAbort?.abort();
         labState.abort?.abort();
         if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }

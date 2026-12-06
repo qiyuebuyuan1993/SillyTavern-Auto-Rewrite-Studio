@@ -156,6 +156,12 @@ function shiftRevision(extra, removed, removedHash) {
     return { ...extra, [REVISION]: revision };
 }
 
+export async function saveRewriteChat(ctx, job, step) {
+    const startedAt = performance.now();
+    try { return await ctx.saveChat(); }
+    finally { job.recordSaveStep?.(step, startedAt); }
+}
+
 export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     const removed = job.attempt.swipeId;
     const current = message.swipe_id;
@@ -165,19 +171,19 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     // assembled in this transaction, even when another version has identical text.
     if (!job.removeDraftAfterAutoRewrite) {
         job.draftCleanupResult = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
-        return ctx.saveChat();
+        return saveRewriteChat(ctx, job, 'save-final-swipes');
     }
     if (job.stopRequested || job.cancelled) {
         job.draftCleanupResult = 'stopped';
-        return ctx.saveChat();
+        return saveRewriteChat(ctx, job, 'save-final-swipes');
     }
     if (!(removed < current) || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...') {
         job.draftCleanupResult = 'rewrite-target-changed';
-        return ctx.saveChat();
+        return saveRewriteChat(ctx, job, 'save-final-swipes');
     }
     if (message.swipe_info?.[removed] !== draftInfo || message.swipes?.[removed] !== job.attempt.text) {
         job.draftCleanupResult = 'draft-changed';
-        return ctx.saveChat();
+        return saveRewriteChat(ctx, job, 'save-final-swipes');
     }
     const previous = { swipes: message.swipes, swipe_info: message.swipe_info, swipe_id: current, extra: message.extra };
     const removedHash = fingerprint(job.attempt.text);
@@ -202,7 +208,7 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     Object.assign(message, next);
     if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
     try {
-        await ctx.saveChat();
+        await saveRewriteChat(ctx, job, 'save-draft-removal');
     } catch (error) {
         if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) Object.assign(message, previous);
         job.draftRemovalFailed = true;
@@ -214,6 +220,7 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     job.draftCleanupResult = 'removed';
     shiftCritiqueCacheAfterSwipeDeletion({ chatKey: job.key, floorIndex: job.index, swipeId: removed });
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
+    const displayStartedAt = performance.now();
     const deletionEvent = ctx.eventTypes.MESSAGE_SWIPE_DELETED;
     if (deletionEvent) {
         await ctx.eventSource.emit(deletionEvent, { messageId: job.index, swipeId: removed, newSwipeId: next.swipe_id });
@@ -233,6 +240,7 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
     } else {
         ctx.addOneMessage(message, { type: 'swipe', forceId: job.index, scroll: false });
     }
+    job.recordSaveStep?.('render-after-draft-removal', displayStartedAt);
 }
 
 export async function collapse(job, result) {
@@ -268,8 +276,9 @@ export async function collapse(job, result) {
     ctx.chat.splice(job.index, ctx.chat.length - job.index, final);
     commitMvu(job, final);
     job.settled = true;
-    await ctx.saveChat();
+    await saveRewriteChat(ctx, job, 'save-rewrite');
     forget(job);
+    const displayStartedAt = performance.now();
     const pin = await redraw(job.index, job.key, { preserve: true });
     if (keyOf(getContext()) !== job.key) return;
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_DELETED, ctx.chat.length);
@@ -281,6 +290,7 @@ export async function collapse(job, result) {
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== final) return;
     final.swipes[final.swipe_id] = final.mes;
     final.swipe_info[final.swipe_id] = info(final);
+    job.recordSaveStep?.('render-and-notify', displayStartedAt);
     await saveCompletedRewrite(ctx, job, final, draftInfo);
 }
 

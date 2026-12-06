@@ -37,6 +37,17 @@ function independentPreset(selection) {
     return selection.rewriterApiPresets?.find(preset => preset.id === selection.rewriterApiPresetId);
 }
 
+export async function ttAgentRequiresTransportRewrite(host = globalThis.__TAURITAVERN__) {
+    if (typeof host?.api?.agent?.profiles?.load !== 'function') return false;
+    try {
+        const setting = await host.api.extension.store.tryGetJson({ namespace: 'agent-system', key: 'settings' });
+        if (typeof setting?.found !== 'boolean') return true;
+        return setting.found && Boolean(setting.value?.agentModeEnabled);
+    } catch {
+        return true;
+    }
+}
+
 function independentBaseUrl(preset) {
     if (!preset) throw new Error('所选重写 API 预设已删除，请重新选择');
     const url = normalizeBaseUrl(preset.url);

@@ -6,7 +6,7 @@ import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createWorkbenchUI } from './src/workbench-ui.js';
-import { createModelRouting } from './model-routing.js';
+import { createModelRouting, ttAgentRequiresTransportRewrite } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
@@ -71,6 +71,7 @@ let installed = false;
 let ui;
 let cycle;
 let pending;
+let starting;
 let running;
 let scheduler;
 let storyOracleBridge;
@@ -448,7 +449,21 @@ function clearPending() {
     scheduler?.cancel();
     cycle?.notice?.finish(false);
     if (cycle) cycle.notice = null;
+    if (!pending) return;
     pending = null;
+    notifyRewriteActivity();
+}
+
+function notifyRewriteActivity() {
+    if (globalThis.__TAURITAVERN__) globalThis.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+}
+
+function hasRewriteWork(chat) {
+    if (!installed) return false;
+    const ctx = getContext();
+    if (ctx.chat !== chat) return false;
+    const key = chatKey(ctx);
+    return starting?.key === key || running?.key === key || Boolean(pending && matches(pending, ctx, false));
 }
 
 const beginNotice = () => globalThis[Symbol.for('st.generation-notifications.sequence.v1')]?.begin?.() ?? null;
@@ -873,6 +888,7 @@ function captureAutomaticReply(id, type) {
     const stream = ctx.streamingProcessor;
     if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
     pending = { ...attempt, cycleId: cycle.id, removableDraft: isNewAutomaticDraft(attempt, cycle) };
+    notifyRewriteActivity();
     diagnostics.record('queued', { floor: attempt.index, sourcePage: attempt.swipeId + 1, draftProven: pending.removableDraft });
     cycle.notice ??= beginNotice();
     ui?.refresh();
@@ -921,6 +937,14 @@ function isRewriteOutputPending(chat, messageIndex, message) {
     return messageIndex > job.index + 1 && ownsTail(job, ctx);
 }
 
+function usesPreparedKnotsRecall(chat, type) {
+    const job = running;
+    if (!job?.reuseKnotsRecall || !job.inplace || !job.generating || job.generationFinished
+        || !sameJob(job) || getContext().chat !== chat || !ownsInplace(job)) return false;
+    return type === undefined || (type === 'swipe' && job.awaitingNativeSwipe)
+        || (type === 'normal' && job.rewriteRequestType === 'normal' && job.nativeStarted);
+}
+
 async function notifySavedRewrite(ctx, job) {
     if (!job.automatic || job.stopRequested || !sameJob(job)
         || ctx.chat !== getContext().chat || job.index !== ctx.chat.length - 1) return;
@@ -967,7 +991,7 @@ function appendFeedback(ctx, text, job) {
 }
 
 async function rewrite(attempt, automatic = true, notice = null, options = {}) {
-    if (running) { notice?.finish(false); return; }
+    if (running || starting) { notice?.finish(false); return; }
     const ctx = getContext();
     const cfg = settings();
     const quick = getQuickDraft(attempt.key);
@@ -996,13 +1020,20 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     }
 
     if (attempt.message.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
-        const loaded = await core.hydrateChatMessageSwipes(attempt.index).catch(error => {
+        starting = attempt;
+        notifyRewriteActivity();
+        let loaded = false;
+        try {
+            loaded = await core.hydrateChatMessageSwipes(attempt.index);
+        } catch (error) {
             diagnostics.record('swipe-load-failed', { floor: attempt.index, error: describeStudioError(error) });
             console.error('[Auto Rewrite] Load swipe versions', error);
             setStatus('无法加载当前楼层的滑动版本，已暂缓重写');
-            return false;
-        });
-        if (!loaded || running || !matches(attempt)
+        } finally {
+            starting = null;
+            notifyRewriteActivity();
+        }
+        if (!loaded || !installed || running || !matches(attempt)
             || !isIdle() || composerBusy()) {
             notice?.finish(false);
             return;
@@ -1043,12 +1074,16 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         extraPromptArmed: false,
         notice: notice ?? beginNotice(),
         quickUsedText: quickText,
+        recordSaveStep(step, startedAt) {
+            diagnostics.record('rewrite-save-step', { floor: attempt.index, step, elapsedMs: Math.round(performance.now() - startedAt) });
+        },
         timing: {
             startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now,
             rewriteStartedAt: now,
         },
     };
     running = job;
+    notifyRewriteActivity();
     diagnostics.record('rewrite-started', { floor: job.index, sourcePage: attempt.swipeId + 1, automatic,
         stage: job.stage, draftCleanupRequested, draftProven: attempt.removableDraft === true });
 
@@ -1188,10 +1223,25 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
         const routeSelection = { ...settings() };
         const independentApi = Boolean(routeSelection.rewriterApiPresetId);
-        // TT's Agent-capable native swipe can store request settings as a run snapshot.
-        // The normal Generate path keeps the credentials in the transport request.
-        const ttAgentCapable = typeof globalThis.__TAURITAVERN__?.api?.agent?.profiles?.load === 'function';
-        if (canRewriteInplace() && !(independentApi && ttAgentCapable)) {
+        // Active TT Agent runs use a frozen model connection instead of the transport hook.
+        const nativeRewrite = canRewriteInplace() && !(independentApi && await ttAgentRequiresTransportRewrite());
+        if (globalThis.__TAURITAVERN__) {
+            const bridge = globalThis.qqj_v3_public_bridge_v1;
+            job.reuseKnotsRecall = typeof bridge?.readStudioRewriteRecall === 'function';
+            try {
+                job.knotsRecall = await waitForKnotsWriteWindow(job, () => matches(attempt), '', () =>
+                    bridge?.readStudioRewriteRecall?.({ chat: ctx.chat, messageId: job.index, message: job.source }));
+                const recall = Boolean(job.knotsRecall?.recallText);
+                const prequel = Boolean(job.knotsRecall?.prequelText);
+                const result = !job.reuseKnotsRecall ? 'bridge-unavailable' : recall || prequel ? 'reused' : 'unavailable';
+                diagnostics.record('rewrite-recall', { floor: job.index, result, recall, prequel });
+            } catch (error) {
+                diagnostics.record('rewrite-recall', { floor: job.index, result: 'failed', error: describeStudioError(error) });
+            }
+        }
+        await waitForKnotsWriteWindow(job, () => matches(attempt));
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+        if (nativeRewrite) {
             await prepareInplace(job, instruction);
         } else {
             const { message, index } = appendFeedback(ctx, instruction, job);
@@ -1244,6 +1294,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             // so MVU waiting periods never persist temporary rewrite connection settings.
             job.route?.release();
             job.presetRoute?.release();
+            if (job.replyReceivedAt != null) job.recordSaveStep('host-generation-tail', job.replyReceivedAt);
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
@@ -1377,6 +1428,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
         if (running === job) running = null;
+        notifyRewriteActivity();
         ui?.sync();
         ui?.refresh();
     }
@@ -1440,7 +1492,7 @@ export function enable() {
     const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft, isRewriteOutputPending };
+    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft, isRewriteOutputPending, hasRewriteWork, usesPreparedKnotsRecall };
     const ctx = getContext();
     const { eventTypes: events } = ctx;
     if (tookOverLegacy) {
@@ -1649,6 +1701,7 @@ export function enable() {
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
             running.replyReceived = true;
+            running.replyReceivedAt ??= performance.now();
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
         }
         markStaging(running);
@@ -1781,6 +1834,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    notifyRewriteActivity();
     streamGuard.reset();
     clearPending();
     cycle = null;

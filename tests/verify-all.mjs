@@ -4,12 +4,17 @@ import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const testContextKey = Symbol.for('studio.verification.context');
+
 // Stub SillyTavern host module imports when running unit tests outside SillyTavern
 registerHooks({
     resolve(specifier, context, nextResolve) {
         if (specifier.endsWith('/extensions.js')) {
-            return { shortCircuit: true, url: 'data:text/javascript,export function getContext(){return null;}' };
+            return { shortCircuit: true, url: 'data:text/javascript,export function getContext(){return globalThis[Symbol.for("studio.verification.context")] ?? null;}' };
         }
+        if (specifier.endsWith('/preset-manager.js')) return { shortCircuit: true, url: 'data:text/javascript,export const getPresetManager = () => null;' };
+        if (specifier.endsWith('/slash-commands.js')) return { shortCircuit: true, url: 'data:text/javascript,export const CONNECT_API_MAP = {};' };
+        if (specifier.endsWith('/openai.js')) return { shortCircuit: true, url: 'data:text/javascript,export const getChatCompletionModel = () => "", model_list = [], proxies = [], settingsToUpdate = {};' };
         return nextResolve(specifier, context);
     },
 });
@@ -61,7 +66,8 @@ const {
     createStoryOracleBridge,
     inspectStoryOracleStatus,
 } = await import('../src/story-oracle-defer.js');
-const { compareSemver } = await import('../src/updater.js');
+const { compareSemver, REPO_URL } = await import('../src/updater.js');
+const { createModelRouting, ttAgentRequiresTransportRewrite } = await import('../model-routing.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
     BUILTIN_FEEDBACK_PRESETS,
@@ -467,6 +473,8 @@ test('combineCrossPassResults catches position bias when judge always praises ri
 
 console.log('\n8) Mobile Responsive & Version Sync Guard Tests');
 test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS contracts hold', () => {
+    assert.equal(REPO_URL, 'https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio');
+    assert.equal(compareSemver('5.2.1-tt.4', '5.2.1-tt.3'), 1);
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
     const updaterSrc = fs.readFileSync(path.join(rootDir, 'src/updater.js'), 'utf8');
     assert.ok(updaterSrc.includes(`CURRENT_VERSION = '${manifest.version}'`), 'manifest.json and updater.js version mismatch');
@@ -963,6 +971,59 @@ test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switch
 });
 
 console.log('\n17) Independent Chat Completion Preset Routing Tests');
+const agentCapableHost = tryGetJson => ({ api: { agent: { profiles: { load() {} } }, extension: { store: { tryGetJson } } } });
+const normalNative = await ttAgentRequiresTransportRewrite(agentCapableHost(async request => {
+    assert.deepEqual(request, { namespace: 'agent-system', key: 'settings' });
+    return { found: true, value: { agentModeEnabled: false } };
+}));
+const unsetAgent = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => ({ found: false })));
+const activeAgent = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => ({ found: true, value: { agentModeEnabled: true } })));
+const missingAgentSettings = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => { throw new Error('Unavailable'); }));
+test('TT independent API can use native swipe with Agent off; an active or unreadable Agent setting keeps its request-local transport', () => {
+    assert.deepEqual([normalNative, unsetAgent, activeAgent, missingAgentSettings], [false, false, true, true]);
+});
+
+test('native and temporary-turn independent requests keep the assembled preset and the prepared recall in request-scoped prompts', () => {
+    const extensionPrompts = {};
+    const job = { id: 'proof', knotsRecall: { recallText: '已选旧事', prequelText: '已选前情', depth: 2 } };
+    const ctx = { mainApi: 'openai', extensionPrompts,
+        setExtensionPrompt(key, text, position, depth, _scan, role) { extensionPrompts[key] = { text, position, depth, role }; },
+        eventTypes: { CHAT_COMPLETION_SETTINGS_READY: 'settings-ready' },
+        eventSource: {
+            makeLast(_event, listener) { this.listener = listener; },
+            removeListener(_event, listener) { assert.equal(this.listener, listener); this.listener = null; },
+        },
+    };
+    globalThis[testContextKey] = ctx;
+    try {
+        for (const type of ['swipe', 'normal']) {
+            applyRewriterExtensionPrompts(ctx, job, type);
+            assert.deepEqual(Object.values(extensionPrompts), [
+                { text: '已选前情', position: 1, depth: 2, role: 0 },
+                { text: '已选旧事', position: 1, depth: 2, role: 0 },
+            ]);
+            const lease = createModelRouting().acquire({
+                rewriterApiPresetId: 'fixture',
+                rewriterApiPresets: [{ id: 'fixture', url: 'https://example.test/v1', key: 'test-only', model: 'writer' }],
+            }, request => request.type === type);
+            const prompt = [{ role: 'system', content: '事先组装的预设正文' }];
+            const unrelated = { type: 'quiet', messages: prompt };
+            ctx.eventSource.listener(unrelated);
+            assert.deepEqual(unrelated, { type: 'quiet', messages: prompt });
+            const request = { type, messages: prompt };
+            ctx.eventSource.listener(request);
+            lease.assertApplied();
+            assert.equal(request.messages, prompt);
+            assert.equal(request.model, 'writer');
+            assert.equal(request.proxy_password, 'test-only');
+            assert.equal(ctx.proxy_password, undefined);
+            lease.release();
+            clearRewriterExtraPrompts(ctx, job);
+            assert.deepEqual(extensionPrompts, {});
+        }
+    } finally { delete globalThis[testContextKey]; }
+});
+
 test('preset-routing isolates preset fields from connection fields, swaps cleanly, supports promptsOnly, and restores losslessly', () => {
     const mockSettingsToUpdate = {
         chat_completion_source: ['#chat_completion_source', 'chat_completion_source', false, true],

@@ -1,5 +1,9 @@
 /* Light-DOM minimal footprint: optional topbar icon, compact chat bottom bar & staging guards. Zero extensions-drawer footprint. */
 
+body:has(> #starw-workbench-host[data-workbench-open]) #toast-container {
+  z-index: 2000080 !important;
+}
+
 #top-settings-holder #starw-topbar-button .drawer-toggle {
   cursor: pointer;
   touch-action: manipulation;

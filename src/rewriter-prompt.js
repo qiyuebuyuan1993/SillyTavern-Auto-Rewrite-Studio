@@ -288,7 +288,8 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         items.push(...plan.tailEntries.map(entry => ({ ...entry, position: 'in_chat', depth: 0 })));
     }
 
-    if (!items.length && !job.turnUserInput) return { applied: 0, keys: [] };
+    const knots = job.knotsRecall;
+    if (!items.length && !job.turnUserInput && !knots?.recallText && !knots?.prequelText) return { applied: 0, keys: [] };
 
     let baseDepth = 0;
     if (job.inplace && type !== 'swipe' && Array.isArray(ctx.chat) && Number.isInteger(job.index)) {
@@ -301,6 +302,13 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         : text => text;
 
     const keys = [];
+    job.extraInjectionKeys = keys;
+    for (const [slot, text] of [['prequel', knots?.prequelText], ['recall', knots?.recallText]]) {
+        if (!text) continue;
+        const key = `auto_rewrite_${job.id}_qqj_${slot}`;
+        keys.push(key);
+        ctx.setExtensionPrompt(key, text, promptTypes.IN_CHAT, knots.depth, false, promptRoles.SYSTEM);
+    }
     for (let i = 0; i < items.length; i++) {
         const entry = items[i];
         const text = String(substitute(entry.content) ?? '').trim();
@@ -325,7 +333,6 @@ ${job.turnUserInput}
         keys.push(key);
     }
 
-    job.extraInjectionKeys = keys;
     return { applied: keys.length, keys };
 }
 

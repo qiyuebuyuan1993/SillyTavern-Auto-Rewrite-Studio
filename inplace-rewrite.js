@@ -2,7 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf, saveCompletedRewrite } from './revisions.js';
+import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
@@ -247,7 +247,8 @@ export async function commitInplace(job, result) {
     job.settled = true;
     clearInplacePrompts(job);
     ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
-    await ctx.saveChat();
+    await saveRewriteChat(ctx, job, 'save-rewrite');
+    const displayStartedAt = performance.now();
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     if (typeof core.finalizeMessageContent === 'function') {
         await core.finalizeMessageContent(job.index);
@@ -259,6 +260,7 @@ export async function commitInplace(job, result) {
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
+    job.recordSaveStep?.('render-and-notify', displayStartedAt);
     await saveCompletedRewrite(ctx, job, job.source, draftInfo);
 }
 
