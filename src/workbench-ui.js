@@ -312,6 +312,13 @@ function renderWorkbenchMarkup() {
               <div class="rw-row" id="rw_ov_active_pills"></div>
               <pre class="rw-pre" id="rw_ov_feedback_preview"></pre>
             </div>
+            <details class="rw-details">
+              <summary><span>版本更新说明</span></summary>
+              <div class="rw-details-body">
+                <p><strong>5.2.1-tt.1</strong> 一体化重写会单独带上本轮玩家原话，提示模型保留否定、疑问和未作出的决定。</p>
+                <p><strong>5.2.1 · TT 联用版</strong> 支持重写专用 API 预设、自动重写排队提示、千千结与词汇映射联动，以及按需删除本轮初稿。</p>
+              </div>
+            </details>
           </section>
 
           <!-- TAB 2: 流水线与模型 -->
