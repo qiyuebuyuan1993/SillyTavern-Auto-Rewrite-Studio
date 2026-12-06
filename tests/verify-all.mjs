@@ -792,6 +792,39 @@ test('applyRewriterExtensionPrompts injects slotted prompts with macro sub, tool
     assert.equal(job.extraPromptArmed, false);
 });
 
+test('unified rewrites send the original player message independently of chat input regex', () => {
+    const original = '我问，可不可以不带伞就回去？\n我还没有决定。';
+    const chat = [{ is_user: true, mes: original }, { mes: '对方听她说完。' }];
+
+    for (const type of ['normal', 'swipe']) {
+        const extensionPrompts = {};
+        const ctx = { chat, extensionPrompts, setExtensionPrompt(key, value, position, depth, scan, role) {
+            extensionPrompts[key] = { value, position, depth, scan, role };
+        } };
+        const job = {
+            id: type,
+            index: 1,
+            inplace: type === 'swipe',
+            turnUserInput: original,
+            extraPromptPlan: buildRewriterPromptPlan({}, 'unified'),
+        };
+
+        const { keys } = applyRewriterExtensionPrompts(ctx, job, type);
+        assert.equal(keys.length, 1);
+        const { value, position, depth, scan, role } = extensionPrompts[keys[0]];
+        assert.ok(value.includes(`【本轮玩家原话】\n${original}\n`));
+        assert.ok(value.includes('否定、疑问、条件'));
+        assert.deepEqual({ position, depth, scan, role }, { position: 1, depth: 0, scan: false, role: 0 });
+        assert.equal(chat[0].mes, original);
+
+        clearRewriterExtraPrompts(ctx, job);
+        assert.deepEqual(extensionPrompts, {});
+
+        job.turnUserInput = '';
+        assert.equal(applyRewriterExtensionPrompts(ctx, job, type).applied, 0);
+    }
+});
+
 test('applyTailRewriterPrompts appends after preset CoT, strips trailing assistant prefill safely, and ignores disarmed jobs', () => {
     const tpl = createEntryFromTemplate('skip_cot');
     const settings = {
