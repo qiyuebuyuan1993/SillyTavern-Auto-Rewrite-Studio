@@ -2,6 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction, finishMvu } from './mvu-compat.js';
+import { shiftCritiqueCacheAfterSwipeDeletion } from './src/critic-cache.js';
 
 export const REVISION = 'auto_rewrite_revision';
 export const TEMP = 'auto_rewrite_temporary';
@@ -142,6 +143,85 @@ function info(message) {
         extra: structuredClone(message.extra ?? {}) };
 }
 
+function shiftRevision(extra, removed, removedHash) {
+    const record = extra?.[REVISION];
+    const indices = ['originalSwipe', 'sourceSwipe', 'rewrittenSwipe'];
+    if (!record || !indices.some(field => Number.isInteger(record[field]) && record[field] >= removed)) return extra;
+    const revision = { ...record };
+    for (const field of indices) {
+        if (revision[field] === removed) revision[field] = null;
+        else if (Number.isInteger(revision[field]) && revision[field] > removed) revision[field]--;
+    }
+    if (record.originalSwipe === removed && record.originalHash === removedHash) delete revision.originalHash;
+    return { ...extra, [REVISION]: revision };
+}
+
+export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
+    const removed = job.attempt.swipeId;
+    const current = message.swipe_id;
+    const revision = message.extra?.[REVISION];
+    const text = message.mes?.trim();
+    // The new version was saved before listeners ran. Only remove the exact draft slot
+    // assembled in this transaction, even when another version has identical text.
+    if (!job.removeDraftAfterAutoRewrite || job.stopRequested || job.cancelled || !(removed < current)
+        || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...'
+        || message.swipe_info?.[removed] !== draftInfo || message.swipes?.[removed] !== job.attempt.text) {
+        return ctx.saveChat();
+    }
+    const previous = { swipes: message.swipes, swipe_info: message.swipe_info, swipe_id: current, extra: message.extra };
+    const removedHash = fingerprint(job.attempt.text);
+    const swipes = [...previous.swipes];
+    const swipeInfo = [...previous.swipe_info];
+    swipes.splice(removed, 1);
+    swipeInfo.splice(removed, 1);
+    const next = {
+        swipes,
+        swipe_info: swipeInfo.map(entry => {
+            const extra = shiftRevision(entry?.extra, removed, removedHash);
+            return extra === entry?.extra ? entry : { ...entry, extra };
+        }),
+        swipe_id: current - 1,
+        extra: shiftRevision(previous.extra, removed, removedHash),
+    };
+    if (Array.isArray(message.variables)) {
+        previous.variables = message.variables;
+        next.variables = [...message.variables];
+        next.variables.splice(removed, 1);
+    }
+    Object.assign(message, next);
+    if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
+    try {
+        await ctx.saveChat();
+    } catch (error) {
+        if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) Object.assign(message, previous);
+        job.draftRemovalFailed = true;
+        console.warn('[Auto Rewrite] Could not save removal of the initial reply swipe:', error);
+        return;
+    }
+    job.draftRemoved = true;
+    shiftCritiqueCacheAfterSwipeDeletion({ chatKey: job.key, floorIndex: job.index, swipeId: removed });
+    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
+    const deletionEvent = ctx.eventTypes.MESSAGE_SWIPE_DELETED;
+    if (deletionEvent) {
+        await ctx.eventSource.emit(deletionEvent, { messageId: job.index, swipeId: removed, newSwipeId: next.swipe_id });
+    }
+    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
+    if (globalThis.__TAURITAVERN__ && typeof core.finalizeMessageContent === 'function') {
+        // TT prepares the displayed content per swipe ID, so a counter update cannot finish it.
+        if (message.swipe_id === next.swipe_id && document.querySelector(`#chat > .mes[mesid="${job.index}"]`)) {
+            ctx.addOneMessage(message, { type: 'swipe', forceId: job.index, scroll: false });
+            await core.finalizeMessageContent(job.index);
+        }
+    } else if (typeof core.updateSwipeCounter === 'function') {
+        await core.updateSwipeCounter(job.index);
+        if (keyOf(getContext()) === job.key && ctx.chat[job.index] === message) {
+            core.refreshActiveSwipeButtons?.([job.index]);
+        }
+    } else {
+        ctx.addOneMessage(message, { type: 'swipe', forceId: job.index, scroll: false });
+    }
+}
+
 export async function collapse(job, result) {
     const ctx = getContext();
     if (!ownsTail(job, ctx)) throw new Error('聊天或原稿已变化，未覆盖新的聊天内容');
@@ -170,6 +250,7 @@ export async function collapse(job, result) {
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = rewrittenSwipe;
     final.swipe_info = [...original.swipe_info, info(final)];
+    const draftInfo = final.swipe_info[sourceSwipe];
     mergeSwipeVariables(original, result, final);
     ctx.chat.splice(job.index, ctx.chat.length - job.index, final);
     commitMvu(job, final);
@@ -187,7 +268,7 @@ export async function collapse(job, result) {
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== final) return;
     final.swipes[final.swipe_id] = final.mes;
     final.swipe_info[final.swipe_id] = info(final);
-    await ctx.saveChat();
+    await saveCompletedRewrite(ctx, job, final, draftInfo);
 }
 
 export async function restore(job) {

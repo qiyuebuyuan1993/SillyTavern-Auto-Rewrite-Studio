@@ -2,7 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf } from './revisions.js';
+import { REVISION, keyOf, saveCompletedRewrite } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
@@ -236,6 +236,7 @@ export async function commitInplace(job, result) {
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = original.swipes.length;
     final.swipe_info = [...original.swipe_info, info(final)];
+    const draftInfo = final.swipe_info[job.attempt.swipeId];
     mergeSwipeVariables(original, result, final);
     commitMvu(job, final);
     // Keep the original message object and ID. Subscribers see an update/swipe,
@@ -247,13 +248,18 @@ export async function commitInplace(job, result) {
     clearInplacePrompts(job);
     ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
     await ctx.saveChat();
+    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (typeof core.finalizeMessageContent === 'function') {
+        await core.finalizeMessageContent(job.index);
+        if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    }
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
-    await ctx.saveChat();
+    await saveCompletedRewrite(ctx, job, job.source, draftInfo);
 }
 
 export async function restoreInplace(job) {

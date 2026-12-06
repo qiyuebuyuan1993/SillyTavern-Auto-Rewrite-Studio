@@ -1,7 +1,7 @@
 {
     "display_name": "正文重写 · 审校工作台",
     "author": "jgu75968-boop (based on wujimol)",
-    "version": "5.2.1",
+    "version": "5.2.1-tt.1",
     "description": "一体化/双模型独立审稿重写、多版本逐字Diff对比、AI对比评析与提示词反哺优化；内置Shadow DOM独立工作室工作台，同楼保留各版，无需修改酒馆本体。",
     "homePage": "https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio",
     "loading_order": 225,

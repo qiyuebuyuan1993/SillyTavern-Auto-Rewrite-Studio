@@ -2,6 +2,7 @@ import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
 import { CONNECT_API_MAP } from '../../../slash-commands.js';
 import { getChatCompletionModel, model_list, proxies, settingsToUpdate } from '../../../openai.js';
+import { fetchAuxCustomModels, normalizeBaseUrl } from './src/aux-api.js';
 
 // Only connection fields are borrowed. Prompts, post-processing, tools, regex,
 // sampling and the selected writing preset remain owned by the current chat.
@@ -32,9 +33,25 @@ function catalogKey(target) {
         s.zai_endpoint, s.pollinations_endpoint]);
 }
 
+function independentPreset(selection) {
+    return selection.rewriterApiPresets?.find(preset => preset.id === selection.rewriterApiPresetId);
+}
+
+function independentBaseUrl(preset) {
+    if (!preset) throw new Error('所选重写 API 预设已删除，请重新选择');
+    const url = normalizeBaseUrl(preset.url);
+    let parsed;
+    try { parsed = new URL(url); } catch {}
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        throw new Error('请填写有效的 HTTP 或 HTTPS API Base URL');
+    }
+    return url;
+}
+
 export function createModelRouting() {
     let active;
     const catalogs = new Map();
+    const independentCatalogs = new WeakMap();
     const profiles = () => getContext().extensionSettings.connectionManager?.profiles ?? [];
     const baseline = () => active?.before ?? getContext().chatCompletionSettings;
 
@@ -147,6 +164,25 @@ export function createModelRouting() {
                 mainCatalogLoaded = catalogs.has(catalogKey(mainTarget));
             } catch {}
         }
+        if (selection.rewriterApiPresetId) {
+            const preset = independentPreset(selection);
+            const label = preset?.name?.trim() || '插件 API 预设';
+            const model = preset?.model?.trim() || '';
+            const models = [...new Set([model, ...(independentCatalogs.get(preset) ?? [])])]
+                .filter(Boolean).map(id => ({ id, label: id }));
+            let error = '';
+            let canFetch = false;
+            try {
+                independentBaseUrl(preset);
+                canFetch = true;
+                if (ctx.mainApi !== 'openai') error = '使用重写 API 预设需要将主对话设为聊天补全';
+                else if (!model) error = '请填写插件 API 预设的重写模型';
+            } catch (err) { error = err.message; }
+            return { profiles: available, models, label, model, source: 'openai', error, canFetch,
+                supported: ctx.mainApi === 'openai', catalogLoaded: independentCatalogs.has(preset),
+                mainProfiles, mainProfileId, mainSource, mainModel, mainModels,
+                mainCanProfile, mainCanModel, mainCanFetch, mainCatalogLoaded };
+        }
         try {
             const target = targetFor(selection);
             return { profiles: available, models: suggestions(target), source: target.source,
@@ -198,6 +234,13 @@ export function createModelRouting() {
     }
 
     async function refreshModels(selection, signal) {
+        if (selection.rewriterApiPresetId) {
+            const preset = independentPreset(selection);
+            const url = independentBaseUrl(preset);
+            const models = await fetchAuxCustomModels({ url, key: preset.key?.trim() });
+            independentCatalogs.set(preset, models);
+            return models.map(id => ({ id, label: id }));
+        }
         const target = targetFor(selection);
         if (!CATALOG_SOURCES.has(target.source)) return suggestions(target);
         const s = target.settings;
@@ -220,6 +263,38 @@ export function createModelRouting() {
     }
 
     function acquire(selection, acceptsRequest) {
+        if (selection.rewriterApiPresetId) {
+            const preset = independentPreset(selection);
+            const url = independentBaseUrl(preset);
+            const model = preset.model?.trim();
+            if (!model) throw new Error('请填写插件 API 预设的重写模型');
+            const key = preset.key?.trim() || '';
+            const ctx = getContext();
+            const event = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
+            if (ctx.mainApi !== 'openai' || !event) throw new Error('当前酒馆的聊天补全接口不支持重写 API 预设');
+            let applied = false;
+            const routeRequest = data => {
+                if (!data || !acceptsRequest(data)) return;
+                // Use the same request-local proxy fields as the independent critic API.
+                // Do not let the main connection's custom headers or overrides follow it.
+                delete data.secret_id;
+                delete data.custom_url;
+                delete data.custom_include_headers;
+                delete data.custom_include_body;
+                delete data.custom_exclude_body;
+                delete data.custom_api_format;
+                Object.assign(data, { chat_completion_source: 'openai', reverse_proxy: url, proxy_password: key, model });
+                applied = true;
+            };
+            ctx.eventSource.makeLast(event, routeRequest);
+            return {
+                label: `${preset.name?.trim() || '插件 API 预设'} / ${model}`,
+                release: () => ctx.eventSource.removeListener(event, routeRequest),
+                assertApplied() {
+                    if (!applied) throw new Error('酒馆没有应用所选重写 API 预设，已恢复原稿');
+                },
+            };
+        }
         if (!selection.profileId && !selection.model?.trim()) return { release() {}, label: '当前 API / 当前模型' };
         if (getContext().mainApi !== 'openai') throw new Error('选择重写模型需要使用聊天补全 API');
         if (active) throw new Error('上一轮模型切换尚未结束');

@@ -164,6 +164,21 @@ export function deleteCritiqueCache({ chatKey, floorIndex, swipeId = 0 } = {}, c
     return true;
 }
 
+export function shiftCritiqueCacheAfterSwipeDeletion({ chatKey, floorIndex, swipeId }) {
+    const all = { ...readAll() };
+    const entries = Object.values(all).filter(entry => entry?.chatKey === chatKey
+        && entry.floorIndex === floorIndex && entry.swipeId >= swipeId);
+    if (!entries.length) return;
+    for (const entry of entries) delete all[entry.key];
+    for (const entry of entries) {
+        if (entry.swipeId === swipeId) continue;
+        const shifted = { ...entry, swipeId: entry.swipeId - 1 };
+        shifted.key = makeCritiqueCacheKey(shifted);
+        all[shifted.key] = shifted;
+    }
+    writeAll(all);
+}
+
 export function clearAllCritiqueCache(customStorage = null) {
     if (!customStorage) memoryCache = {};
     const store = resolveStorage(customStorage);
