@@ -326,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.1-tt.6</strong> TT 同楼重写遇到已有保存排队时，会先等这些写入完成，再尝试将成稿保存和本轮首稿删除合成一次写入。状态诊断会记录保存方式及采用分开写入的原因。</p>
                 <p><strong>5.2.1-tt.5</strong> 右翻生成或重新生成的首稿进入 Studio 自动重写时，词汇映射的 AI 改写会等到成稿保存后再接手。TT 保存空闲时，可将成稿和已经确认的本轮首稿删除放进同一次写入。插件通知产生新改动时会补存。</p>
-                <p><strong>5.2.1-tt.4</strong> TT 常规生成下，两种 API 共用同楼重写流程，照常使用对话补全预设和插件联动。配套新版千千结可直接带入本轮首稿的有效召回材料。诊断可查看回执复用结果。TT Agent 模式下，独立 API 使用兼容入口。</p>
               </div>
             </details>
           </section>

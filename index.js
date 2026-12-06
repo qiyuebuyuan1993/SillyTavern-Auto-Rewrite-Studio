@@ -11,7 +11,8 @@ import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacte
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
-    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
+    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace,
+    waitForPendingTtSave } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
 import {
@@ -1079,6 +1080,9 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         recordSaveStep(step, startedAt) {
             diagnostics.record('rewrite-save-step', { floor: attempt.index, step, elapsedMs: Math.round(performance.now() - startedAt) });
         },
+        recordSavePlan(reason) {
+            diagnostics.record('rewrite-save-plan', { floor: attempt.index, reason });
+        },
         timing: {
             startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now,
             rewriteStartedAt: now,
@@ -1308,6 +1312,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ');
         if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
         await finishMvu(job, last, () => sameJob(job) && ownsResult());
+        if (job.inplace) await waitForPendingTtSave(job);
         await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ', () => {
             if (!job.stopRequested) setStatus('正在保存重写稿');
             job.timing.finishedAt ??= Date.now();

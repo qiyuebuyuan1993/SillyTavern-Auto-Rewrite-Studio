@@ -10,10 +10,15 @@ const stubs = new Map([
         export const extension_prompt_types = { IN_CHAT: 1 };
         export const extension_prompt_roles = { USER: 1, ASSISTANT: 2 };
         export const finalizeMessageContent = async () => {};
-        export function persistedChatMetadata() {
+        export const enqueueChatSave = task => ${host}.enqueueChatSave(task);
+        function readMetadata() {
             const { lastInContextMessageId, ...metadata } = ${host}.chatMetadata;
             return metadata;
         }
+        export let persistedChatMetadata = readMetadata;
+        export const setFixtureMetadataReader = available => {
+            persistedChatMetadata = available ? readMetadata : undefined;
+        };
     `],
     ['/extensions.js', `export const getContext = () => ${host};`],
     ['/preset-manager.js', 'export const getPresetManager = () => null;'],
@@ -41,14 +46,14 @@ globalThis.dispatchEvent = window.dispatchEvent.bind(window);
 globalThis.$ = () => ({ on() {}, off() {} });
 
 const { enable, disable } = await import('../index.js');
-const { prepareInplace, commitInplace } = await import('../inplace-rewrite.js');
+const { prepareInplace, commitInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
 const { keyOf, REVISION } = await import('../revisions.js');
-const { setFixtureSaving } = await import('./fixture-host/script.js');
+const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
 const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
     'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED'].map(name => [name, name]));
 
-function makeHost({ tt = true, saving = false } = {}) {
+function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
     const listeners = new Map();
     const source = { is_user: false, mes: '本轮首稿', swipes: ['既有成稿', '本轮首稿'], swipe_id: 1,
         swipe_info: [{ extra: { [REVISION]: { id: 'older', rewrittenSwipe: 0 } } }, { extra: {} }], extra: {} };
@@ -76,6 +81,7 @@ function makeHost({ tt = true, saving = false } = {}) {
     globalThis[Symbol.for('studio.tt.test.host')] = ctx;
     globalThis.__TAURITAVERN__ = tt ? {} : undefined;
     setFixtureSaving(saving);
+    setFixtureMetadataReader(metadataReader);
     return { ctx, source, states, emitted };
 }
 
@@ -125,6 +131,7 @@ async function prepareJob(options) {
         key: keyOf(ctx), prefix: [ctx.chat[0]], attempt: { swipeId: 1, text: source.mes },
         draftCleanupRequested: true, removeDraftAfterAutoRewrite: true, automatic: true,
         steps: [], recordSaveStep(step) { this.steps.push(step); },
+        recordSavePlan(reason) { this.savePlan = reason; },
     };
     await prepareInplace(job, '修改意见');
     states.length = 0;
@@ -143,11 +150,35 @@ test('TT saves the final swipe and removes the proven draft in the same write', 
     assert.equal(source.extra[REVISION].rewrittenSwipe, 1);
     assert.equal(source.extra[REVISION].sourceSwipe, null);
     assert.equal(job.draftCleanupResult, 'removed');
+    assert.equal(job.savePlan, 'combined');
     assert.deepEqual(job.steps, ['save-rewrite-and-remove-draft', 'render-and-notify']);
     assert.deepEqual(emitted, [
         [eventTypes.MESSAGE_UPDATED, 1], [eventTypes.MESSAGE_SWIPED, 1],
         [eventTypes.MESSAGE_SWIPE_DELETED, { messageId: 1, swipeId: 1, newSwipeId: 1 }],
     ]);
+});
+
+test('a pending TT save can finish before the combined write without a metadata export', async () => {
+    const { ctx, source, job, result, states } = await prepareJob({ saving: true, metadataReader: false });
+    let finishEarlierWrite;
+    const earlierWrite = new Promise(resolve => { finishEarlierWrite = resolve; });
+    ctx.enqueueChatSave = async task => {
+        await earlierWrite;
+        const value = await task();
+        setFixtureSaving(false);
+        return value;
+    };
+    ctx.eventSource.on(eventTypes.MESSAGE_UPDATED, () => { ctx.chatMetadata.lastInContextMessageId = 1; });
+    const ready = waitForPendingTtSave(job);
+    await Promise.resolve();
+    assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿']);
+    assert.equal(states.length, 0);
+    finishEarlierWrite();
+    await ready;
+    await commitInplace(job, result);
+    assert.equal(states.length, 1);
+    assert.equal(job.savePlan, 'combined');
+    assert.deepEqual(job.steps.slice(0, 2), ['wait-tt-save-queue', 'save-rewrite-and-remove-draft']);
 });
 
 test('TT saves real changes made by notification handlers, including earlier messages', async () => {
@@ -175,12 +206,14 @@ test('a failed combined write keeps the draft and emits no deletion event', asyn
     assert.deepEqual(emitted, []);
 });
 
-for (const [label, options] of [
-    ['other hosts', { tt: false }], ['TT with an existing save', { saving: true }],
+for (const [label, options, reason] of [
+    ['other hosts', { tt: false }, 'host-save-api-unavailable'],
+    ['TT with a queued save at commit time', { saving: true }, 'tt-save-queue-busy'],
 ]) {
     test(`${label}: save the rewrite before a separate deletion`, async () => {
         const { job, result, states } = await prepareJob(options);
         await commitInplace(job, result);
+        assert.equal(job.savePlan, reason);
         assert.deepEqual(states.map(state => state.chat[1].swipes), [
             ['既有成稿', '本轮首稿', 'Studio 成稿'], ['既有成稿', 'Studio 成稿'],
         ]);

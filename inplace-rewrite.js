@@ -202,15 +202,36 @@ export function rememberStoppedInplace(job) {
         timing: clone(job.timing), automatic: job.automatic };
 }
 
+function supportsCombinedTtSave() {
+    return Boolean(globalThis.__TAURITAVERN__)
+        && (typeof core.enqueueChatSave === 'function' || typeof core.persistedChatMetadata === 'function');
+}
+
+export async function waitForPendingTtSave(job) {
+    if (!supportsCombinedTtSave() || !job.removeDraftAfterAutoRewrite || job.stopRequested || job.cancelled
+        || !core.isChatSaving || typeof core.enqueueChatSave !== 'function') return;
+    const startedAt = performance.now();
+    // Wait behind earlier saves without holding the host queue while saving ourselves.
+    await core.enqueueChatSave(() => {});
+    job.recordSaveStep?.('wait-tt-save-queue', startedAt);
+}
+
+function chatMetadataForSave(ctx) {
+    if (typeof core.persistedChatMetadata === 'function') return core.persistedChatMetadata();
+    const metadata = { ...ctx.chatMetadata };
+    delete metadata.lastInContextMessageId;
+    return metadata;
+}
+
 function captureSavedChat(ctx) {
     return {
-        metadata: JSON.stringify(core.persistedChatMetadata()),
+        metadata: JSON.stringify(chatMetadataForSave(ctx)),
         messages: Array.from(ctx.chat, message => JSON.stringify(message)),
     };
 }
 
 function savedChatChanged(ctx, snapshot) {
-    return snapshot.metadata !== JSON.stringify(core.persistedChatMetadata())
+    return snapshot.metadata !== JSON.stringify(chatMetadataForSave(ctx))
         || snapshot.messages.length !== ctx.chat.length
         || snapshot.messages.some((saved, index) => saved !== JSON.stringify(ctx.chat[index]));
 }
@@ -267,9 +288,17 @@ export async function commitInplace(job, result) {
     const addMessage = () => ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
     // TT publishes the whole chat as one transaction. Include a proven removal
     // in that transaction and save again only if the notification hooks changed it.
-    const removal = globalThis.__TAURITAVERN__ && typeof core.persistedChatMetadata === 'function'
-        && !core.isChatSaving && job.removeDraftAfterAutoRewrite
-        ? prepareDraftRemoval(job, job.source, draftInfo) : null;
+    let removal = null;
+    let saveReason = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
+    if (job.removeDraftAfterAutoRewrite) {
+        if (!supportsCombinedTtSave()) saveReason = 'host-save-api-unavailable';
+        else if (core.isChatSaving) saveReason = 'tt-save-queue-busy';
+        else {
+            removal = prepareDraftRemoval(job, job.source, draftInfo);
+            saveReason = removal ? 'combined' : job.draftCleanupResult;
+        }
+    }
+    job.recordSavePlan?.(saveReason);
     let snapshot;
     try {
         if (removal) {
