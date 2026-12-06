@@ -326,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.1-tt.7</strong> 状态诊断会列出补存前变动的字段及其发生环节。已确认属于本轮首稿的词汇映射差异记录，能随成稿写入一并清理。正文、记忆和其他保存数据有新改动时会补存。</p>
                 <p><strong>5.2.1-tt.6</strong> TT 同楼重写遇到已有保存排队时，会先等这些写入完成，再尝试将成稿保存和本轮首稿删除合成一次写入。状态诊断会记录保存方式及采用分开写入的原因。</p>
-                <p><strong>5.2.1-tt.5</strong> 右翻生成或重新生成的首稿进入 Studio 自动重写时，词汇映射的 AI 改写会等到成稿保存后再接手。TT 保存空闲时，可将成稿和已经确认的本轮首稿删除放进同一次写入。插件通知产生新改动时会补存。</p>
               </div>
             </details>
           </section>

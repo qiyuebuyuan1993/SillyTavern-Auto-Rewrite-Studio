@@ -1,4 +1,14 @@
 const EVENT_LIMIT = 40;
+const SAVE_FIELD_LIMIT = 12;
+const SAVE_FIELD_NAMES = new Set([
+    'mes', 'is_user', 'is_system', 'name', 'role', 'title', 'force_avatar', 'send_date', 'gen_started', 'gen_finished',
+    'swipes', 'swipe_id', 'swipe_info', 'extra', 'display_text', 'reasoning', 'reasoning_signature', 'reasoning_duration',
+    'token_count', 'api', 'model', 'image', 'image_swipes', 'media', 'tool_invocations',
+    'variables', 'stat_data', 'display_data', 'extensions', 'tainted', 'integrity', 'lastInContextMessageId',
+    'memory', 'qianqianjie', 'qqj_v3_recall_receipt', 'auto_rewrite_revision',
+    'id', 'sourceSwipe', 'originalSwipe', 'rewrittenSwipe',
+    '__blai_diff_branch_meta', 'originalMes', 'aiMes', 'programMes', 'reverted', 'aiUnchanged', 'message',
+]);
 const GENERATION_TYPES = ['normal', 'swipe', 'regenerate', 'continue', 'quiet', 'impersonate'];
 const STATUS_PREFIXES = [
     ['重写稿已收到 · 千千结', 'waiting-memory-to-save'],
@@ -120,6 +130,47 @@ export function describeStudioConfig(settings) {
             storyOracle: Boolean(settings.deferStoryOracleDiagnose),
         },
     };
+}
+
+export function describeSavedFieldChanges(before, after) {
+    if (before === after) return [];
+    const fields = [];
+    const add = (path, change) => {
+        if (fields.length >= SAVE_FIELD_LIMIT) {
+            if (fields.length === SAVE_FIELD_LIMIT) fields.push({ path: '$', change: 'more-fields' });
+        } else if (!fields.some(field => field.path === path && field.change === change)) {
+            fields.push({ path, change });
+        }
+    };
+    const inspect = (left, right, path = '$', depth = 0) => {
+        if (left === right || fields.length > SAVE_FIELD_LIMIT) return;
+        if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
+            || Array.isArray(left) !== Array.isArray(right) || depth >= 5) {
+            if (JSON.stringify(left) !== JSON.stringify(right)) {
+                add(path, left === undefined ? 'added' : right === undefined ? 'removed' : 'changed');
+            }
+            return;
+        }
+        const oldKeys = Object.keys(left);
+        const newKeys = Object.keys(right);
+        const previousCount = fields.length;
+        for (const key of new Set([...oldKeys, ...newKeys])) {
+            if (fields.length > SAVE_FIELD_LIMIT) break;
+            const oldValue = Object.hasOwn(left, key) ? left[key] : undefined;
+            const newValue = Object.hasOwn(right, key) ? right[key] : undefined;
+            if (Array.isArray(left)) inspect(oldValue, newValue, `${path}[${key}]`, depth + 1);
+            else if (path.endsWith('.__blai_diff_branch_meta') && /^swipe:\d{1,6}$/.test(key)) {
+                inspect(oldValue, newValue, `${path}[${JSON.stringify(key)}]`, depth + 1);
+            } else if (SAVE_FIELD_NAMES.has(key)) inspect(oldValue, newValue, `${path}.${key}`, depth + 1);
+            // Dynamic keys (for example memory names) can contain private text.
+            else if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) add(`${path}.<field>`, 'changed');
+        }
+        if (fields.length === previousCount && oldKeys.length === newKeys.length
+            && oldKeys.every(key => Object.hasOwn(right, key))
+            && oldKeys.some((key, index) => key !== newKeys[index])) add(path, 'field-order');
+    };
+    inspect(before === undefined ? undefined : JSON.parse(before), after === undefined ? undefined : JSON.parse(after));
+    return fields.length ? fields : [{ path: '$', change: 'changed' }];
 }
 
 export function createStudioDiagnostics() {

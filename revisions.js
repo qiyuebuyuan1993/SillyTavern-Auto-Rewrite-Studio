@@ -214,9 +214,9 @@ export function applyDraftRemoval(ctx, message, removal) {
 }
 
 export function rollbackDraftRemoval(message, { next, previous }) {
-    if (message.swipes === next.swipes && message.swipe_id === next.swipe_id) {
-        Object.assign(message, previous);
-    }
+    if (message.swipes !== next.swipes || message.swipe_id !== next.swipe_id) return false;
+    Object.assign(message, previous);
+    return true;
 }
 
 export function markDraftRemovalSaved(job, { removed }) {

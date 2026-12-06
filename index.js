@@ -1083,6 +1083,9 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         recordSavePlan(reason) {
             diagnostics.record('rewrite-save-plan', { floor: attempt.index, reason });
         },
+        recordSaveChanges(changes) {
+            diagnostics.record('rewrite-save-changes', { floor: attempt.index, ...changes });
+        },
         timing: {
             startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now,
             rewriteStartedAt: now,

@@ -5,8 +5,10 @@ import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
     rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
+import { describeSavedFieldChanges } from './src/studio-diagnostics.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
+const VERIDIS_DIFFS = '__blai_diff_branch_meta';
 const clone = value => structuredClone(value);
 const info = message => ({ send_date: message.send_date, gen_started: message.gen_started,
     gen_finished: message.gen_finished, extra: clone(message.extra ?? {}) });
@@ -230,10 +232,30 @@ function captureSavedChat(ctx) {
     };
 }
 
-function savedChatChanged(ctx, snapshot) {
-    return snapshot.metadata !== JSON.stringify(chatMetadataForSave(ctx))
-        || snapshot.messages.length !== ctx.chat.length
-        || snapshot.messages.some((saved, index) => saved !== JSON.stringify(ctx.chat[index]));
+function prepareVeridisDraftDiffRemoval(message, removed) {
+    const table = message[VERIDIS_DIFFS];
+    const branch = `swipe:${removed}`;
+    if (!table || typeof table !== 'object' || Array.isArray(table)) return null;
+    const keys = Object.keys(table);
+    // With no branch to shift, the later Veridis deletion listener is a no-op.
+    if (!keys.includes(branch) || keys.some(key => key !== branch && /^swipe:\d+$/.test(key) && Number(key.slice(6)) >= removed)) return null;
+    const next = { ...table };
+    delete next[branch];
+    return { branch, entry: table[branch], next: keys.length === 1 ? undefined : next };
+}
+
+function describeChatChangesAfterSave(ctx, snapshot) {
+    const metadata = describeSavedFieldChanges(snapshot.metadata, JSON.stringify(chatMetadataForSave(ctx)));
+    const messages = [];
+    let changedMessageCount = 0;
+    for (let index = 0; index < Math.max(snapshot.messages.length, ctx.chat.length); index++) {
+        const before = snapshot.messages[index];
+        const after = JSON.stringify(ctx.chat[index]);
+        if (before === after) continue;
+        changedMessageCount++;
+        if (messages.length < 8) messages.push({ floor: index, fields: describeSavedFieldChanges(before, after) });
+    }
+    return { metadata, messages, changedMessageCount, messageCountChanged: snapshot.messages.length !== ctx.chat.length };
 }
 
 export async function commitInplace(job, result) {
@@ -299,40 +321,73 @@ export async function commitInplace(job, result) {
         }
     }
     job.recordSavePlan?.(saveReason);
+    const veridisDiff = removal && prepareVeridisDraftDiffRemoval(job.source, removal.removed);
     let snapshot;
     try {
         if (removal) {
             applyDraftRemoval(ctx, job.source, removal);
+            if (veridisDiff) {
+                if (veridisDiff.next) job.source[VERIDIS_DIFFS] = veridisDiff.next;
+                else delete job.source[VERIDIS_DIFFS];
+            }
             snapshot = captureSavedChat(ctx);
         } else {
             addMessage();
         }
         await saveRewriteChat(ctx, job, removal ? 'save-rewrite-and-remove-draft' : 'save-rewrite');
     } catch (error) {
-        if (removal) rollbackDraftRemoval(job.source, removal);
+        if (removal && rollbackDraftRemoval(job.source, removal) && veridisDiff
+            && job.source[VERIDIS_DIFFS] === veridisDiff.next) {
+            job.source[VERIDIS_DIFFS] = { ...veridisDiff.next, [veridisDiff.branch]: veridisDiff.entry };
+        }
         throw error;
     }
     if (removal) markDraftRemovalSaved(job, removal);
     const displayStartedAt = performance.now();
     if (!isCurrent()) return;
+    const phases = [];
+    let previousMetadata = snapshot?.metadata;
+    let previousMessage = snapshot?.messages[job.index];
+    const recordPhase = phase => {
+        if (!snapshot || !job.recordSaveChanges) return;
+        const metadata = JSON.stringify(chatMetadataForSave(ctx));
+        const message = JSON.stringify(job.source);
+        const metadataFields = describeSavedFieldChanges(previousMetadata, metadata);
+        const messageFields = describeSavedFieldChanges(previousMessage, message);
+        if (metadataFields.length || messageFields.length) phases.push({ phase, metadata: metadataFields, message: messageFields });
+        previousMetadata = metadata;
+        previousMessage = message;
+    };
+    recordPhase('during-first-save');
     if (removal) addMessage();
     if (typeof core.finalizeMessageContent === 'function') {
         await core.finalizeMessageContent(job.index);
         if (!isCurrent()) return;
     }
+    recordPhase('render-message');
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
     if (!isCurrent()) return;
+    recordPhase('MESSAGE_UPDATED');
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
     if (!isCurrent()) return;
+    recordPhase('MESSAGE_SWIPED');
     if (removal) {
         await notifyDraftRemoval(ctx, job, job.source, removal, false);
         if (!isCurrent()) return;
+        recordPhase('MESSAGE_SWIPE_DELETED');
     }
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
+    recordPhase('studio-sync-current-swipe');
     job.recordSaveStep?.('render-and-notify', displayStartedAt);
-    if (!removal) await saveCompletedRewrite(ctx, job, job.source, draftInfo);
-    else if (savedChatChanged(ctx, snapshot)) await saveRewriteChat(ctx, job, 'save-final-swipes');
+    if (!snapshot) return saveCompletedRewrite(ctx, job, job.source, draftInfo);
+    const pending = describeChatChangesAfterSave(ctx, snapshot);
+    const supplementalSave = Boolean(pending.metadata.length || pending.changedMessageCount || pending.messageCountChanged);
+    job.recordSaveChanges?.({
+        supplementalSave, phases, pending,
+        ...(veridisDiff ? { includedInFirstSave: [`$.${VERIDIS_DIFFS}[${JSON.stringify(veridisDiff.branch)}]`] } : {}),
+    });
+    if (supplementalSave) await saveRewriteChat(ctx, job, 'save-final-swipes');
 }
 
 export async function restoreInplace(job) {

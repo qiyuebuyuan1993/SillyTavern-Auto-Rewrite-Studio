@@ -50,6 +50,7 @@ const { prepareInplace, commitInplace, waitForPendingTtSave } = await import('..
 const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
+const veridisDiffs = '__blai_diff_branch_meta';
 const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
     'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED'].map(name => [name, name]));
 
@@ -132,6 +133,7 @@ async function prepareJob(options) {
         draftCleanupRequested: true, removeDraftAfterAutoRewrite: true, automatic: true,
         steps: [], recordSaveStep(step) { this.steps.push(step); },
         recordSavePlan(reason) { this.savePlan = reason; },
+        recordSaveChanges(changes) { this.saveChanges = changes; },
     };
     await prepareInplace(job, '修改意见');
     states.length = 0;
@@ -183,25 +185,74 @@ test('a pending TT save can finish before the combined write without a metadata 
 
 test('TT saves real changes made by notification handlers, including earlier messages', async () => {
     const { ctx, job, result, states } = await prepareJob();
+    ctx.chatMetadata.extensions = { qianqianjie: { memory: {} } };
     ctx.eventSource.on(eventTypes.MESSAGE_UPDATED, () => {
         ctx.chat[0].extra = { editedByPlugin: true };
-        ctx.chatMetadata.plugin = 'updated';
+        ctx.chatMetadata.extensions.qianqianjie.memory['剧透人物名'] = '私有记忆文本';
     });
     ctx.eventSource.on(eventTypes.MESSAGE_SWIPE_DELETED, () => { ctx.chat[1].mes += '（插件修正）'; });
     await commitInplace(job, result);
     assert.equal(states.length, 2);
     assert.equal(states[1].chat[0].extra.editedByPlugin, true);
-    assert.equal(states[1].metadata.plugin, 'updated');
+    assert.equal(states[1].metadata.extensions.qianqianjie.memory['剧透人物名'], '私有记忆文本');
     assert.equal(states[1].chat[1].swipes[1], 'Studio 成稿（插件修正）');
     assert.equal(job.steps.at(-1), 'save-final-swipes');
+    const diagnostic = job.saveChanges;
+    assert.equal(diagnostic.supplementalSave, true);
+    assert.deepEqual(diagnostic.phases.map(({ phase }) => phase), [
+        'MESSAGE_UPDATED', 'MESSAGE_SWIPE_DELETED', 'studio-sync-current-swipe',
+    ]);
+    assert.deepEqual(diagnostic.phases[0].metadata, [{ path: '$.extensions.qianqianjie.memory.<field>', change: 'changed' }]);
+    assert.deepEqual(diagnostic.phases[1].message, [{ path: '$.mes', change: 'changed' }]);
+    assert.deepEqual(diagnostic.pending.messages.map(({ floor }) => floor), [0, 1]);
+    const copied = JSON.stringify(diagnostic);
+    for (const privateText of ['剧透人物名', '私有记忆文本', 'Studio 成稿']) assert.ok(!copied.includes(privateText));
+});
+
+for (const retainedDiff of [false, true]) {
+    test(`TT removes the exact Veridis draft diff in the first write (retained diff: ${retainedDiff})`, async () => {
+        const { ctx, source, job, result, states, emitted } = await prepareJob();
+        const older = { originalMes: '保留版本', programMes: '保留版本', aiMes: null, reverted: false };
+        const draft = { originalMes: '删除的差异原文', programMes: '删除的程序净化结果', aiMes: null, reverted: false };
+        job.original[veridisDiffs] = { ...(retainedDiff ? { 'swipe:0': older } : {}), 'swipe:1': draft };
+        ctx.eventSource.on(eventTypes.MESSAGE_SWIPE_DELETED, () => {
+            assert.equal(Object.hasOwn(source[veridisDiffs] ?? {}, 'swipe:1'), false);
+        });
+        await commitInplace(job, result);
+        assert.equal(states.length, 1);
+        if (retainedDiff) assert.deepEqual(states[0].chat[1][veridisDiffs], { 'swipe:0': older });
+        else assert.equal(Object.hasOwn(states[0].chat[1], veridisDiffs), false);
+        assert.equal(emitted.at(-1)[0], eventTypes.MESSAGE_SWIPE_DELETED);
+        assert.equal(job.saveChanges.supplementalSave, false);
+        assert.deepEqual(job.saveChanges.includedInFirstSave, ['$.__blai_diff_branch_meta["swipe:1"]']);
+    });
+}
+
+test('a higher Veridis diff branch can still be shifted and saved by the deletion hook', async () => {
+    const { ctx, source, job, result, states } = await prepareJob();
+    job.original[veridisDiffs] = { 'swipe:1': { programMes: '首稿' }, 'swipe:2': { programMes: '后一个分支' } };
+    ctx.eventSource.on(eventTypes.MESSAGE_SWIPE_DELETED, () => {
+        const table = source[veridisDiffs];
+        table['swipe:1'] = table['swipe:2'];
+        delete table['swipe:2'];
+    });
+    await commitInplace(job, result);
+    assert.equal(states.length, 2);
+    assert.deepEqual(states[0].chat[1][veridisDiffs], job.original[veridisDiffs]);
+    assert.deepEqual(states[1].chat[1][veridisDiffs], { 'swipe:1': { programMes: '后一个分支' } });
+    assert.equal(job.saveChanges.phases[0].phase, 'MESSAGE_SWIPE_DELETED');
+    assert.ok(job.saveChanges.phases[0].message.some(({ path }) => path === '$.__blai_diff_branch_meta["swipe:2"]'));
 });
 
 test('a failed combined write keeps the draft and emits no deletion event', async () => {
     const { ctx, source, job, result, emitted } = await prepareJob();
+    const table = { 'swipe:1': { programMes: '仍可恢复的差异' } };
+    job.original[veridisDiffs] = table;
     ctx.saveChat = async () => { throw new Error('write rejected'); };
     await assert.rejects(() => commitInplace(job, result), /write rejected/);
     assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', 'Studio 成稿']);
     assert.equal(source.extra[REVISION].rewrittenSwipe, 2);
+    assert.deepEqual(source[veridisDiffs], table);
     assert.equal(job.draftRemoved, undefined);
     assert.deepEqual(emitted, []);
 });
