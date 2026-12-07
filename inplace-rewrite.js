@@ -6,6 +6,7 @@ import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRem
     rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 import { describeSavedFieldChanges } from './src/studio-diagnostics.js';
+import { buildTtRewriteTask } from './src/rewriter-prompt.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
 const VERIDIS_DIFFS = '__blai_diff_branch_meta';
@@ -95,10 +96,15 @@ export function updateInplacePrompts(job, type = 'swipe') {
     const tail = getContext().chat.slice(job.index);
     const depth = type === 'swipe' ? 0 : tail.filter(m => !m.is_system || Array.isArray(m.extra?.tool_invocations)).length;
     const feedback = getRegexedString(job.inplaceFeedback, regex_placement.USER_INPUT, { isPrompt: true, depth });
+    const draft = job.skipInplaceDraft ? '' : getRegexedString(job.original.mes,
+        regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
+    if (job.preserveTtPreset) {
+        job.ttRewriteTask = buildTtRewriteTask(job, { draft, feedback, substitute: text => getContext().substituteParams(text) });
+        return;
+    }
     if (job.skipInplaceDraft) {
         delete getContext().extensionPrompts[job.injectionKeys[0]];
     } else {
-        const draft = getRegexedString(job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
         // Native CC in-chat injection visits newest first (user, assistant), then
         // inserts at the start of chatHistory: assistant draft -> user feedback.
         getContext().setExtensionPrompt(job.injectionKeys[0], draft, core.extension_prompt_types.IN_CHAT,
@@ -162,7 +168,7 @@ export async function prepareInplace(job, feedback) {
     if (job.mvu && job.original.variables?.[job.attempt.swipeId]) {
         source.variables[job.attempt.swipeId] = clone(job.original.variables[job.attempt.swipeId]);
     }
-    updateInplacePrompts(job);
+    if (!job.preserveTtPreset) updateInplacePrompts(job);
     await ctx.saveChat();
 }
 

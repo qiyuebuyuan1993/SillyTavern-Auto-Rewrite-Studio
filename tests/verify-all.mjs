@@ -954,14 +954,15 @@ test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switch
     assert.equal(buildRewriterPromptPlan(cfg, 'dual').stripTrailingPrefill, false);
 
     // Static lifecycle & UI contracts
-    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8').replaceAll('\r\n', '\n');
     assert.ok(idxJs.includes('job.generationFinished = true;\n            clearRewriterExtraPrompts(getContext(), job);'), 'extra prompts must clear immediately after generation before finishMvu');
     assert.ok(idxJs.includes('!running.inplace && running.generating && options?.automatic_trigger'), 'fallback re-arm must not fire for unexpected inplace generations');
 
     const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
     const wbCss = fs.readFileSync(path.join(rootDir, 'workbench.css'), 'utf8');
-    const switchIdx = wbJs.indexOf('id="rw_exp_switch"');
-    const autoIdx = wbJs.indexOf('id="rw_auto_toggle"');
+    const markup = wbJs.replaceAll('\r\n', '\n');
+    const switchIdx = markup.indexOf('id="rw_exp_switch"');
+    const autoIdx = markup.indexOf('id="rw_auto_toggle"');
     assert.ok(switchIdx > 0 && autoIdx > switchIdx && (autoIdx - switchIdx) < 600, 'rw_exp_switch must sit beside rw_auto_toggle');
     assert.ok(wbJs.includes('data-exp-mode="easy"') && wbJs.includes('data-exp-mode="pro"'));
     assert.ok(wbJs.includes('rw_easy_home_card') && wbJs.includes('rw-pro-only') && wbJs.includes('rw-easy-only'));

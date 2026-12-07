@@ -266,6 +266,36 @@ export function clearRewriterExtraPrompts(ctx, job) {
     job.extraPromptArmed = false;
 }
 
+function formatTurnUserInput(text) {
+    return `重写本轮时，以【本轮玩家原话】确定玩家已经说过的话和做过的事。保留原话的否定、疑问、条件和未作出的决定。其他角色可以依照设定回应，玩家的台词、承诺和后续行动由玩家决定。以原话核对初稿和修改意见中提到的玩家言行。
+
+【本轮玩家原话】
+${text}
+【本轮玩家原话结束】`;
+}
+
+export const TT_REWRITE_TASK_END = '【Studio 编辑任务结束】';
+
+export function buildTtRewriteTask(job, { draft, feedback, substitute }) {
+    const extra = (job.extraPromptPlan?.entries ?? [])
+        .map(entry => String(substitute(entry.content) ?? '').trim()).filter(Boolean);
+    return [
+        '【Studio 编辑任务】\n请修改本轮助手初稿，按照下面的意见交付修改后的回复。',
+        job.turnUserInput && formatTurnUserInput(job.turnUserInput),
+        draft && `【助手初稿】\n${draft}\n【助手初稿结束】`,
+        `【本轮修改意见】\n${feedback}\n【本轮修改意见结束】`,
+        ...extra,
+        TT_REWRITE_TASK_END,
+    ].filter(Boolean).join('\n\n');
+}
+
+export function isTtRewriteAnchor(chat, index, messageId, ignoreSymbol) {
+    // Match the last real user row in TT's Chat Completion projection.
+    const user = chat.findLast(message => message.is_user && message.role !== 'tool'
+        && !message.extra?.[ignoreSymbol] && message.extra?.type !== 'narrator');
+    return Boolean(user && user[messageId] === index);
+}
+
 export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
     fallbackTailToInChat = false,
     promptTypes = DEFAULT_PROMPT_TYPES,
@@ -283,8 +313,8 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         return { applied: 0, keys: [] };
     }
 
-    const items = plan?.enabled ? [...plan.extEntries] : [];
-    if (plan?.enabled && fallbackTailToInChat) {
+    const items = plan?.enabled && !job.preserveTtPreset ? [...plan.extEntries] : [];
+    if (plan?.enabled && !job.preserveTtPreset && fallbackTailToInChat) {
         items.push(...plan.tailEntries.map(entry => ({ ...entry, position: 'in_chat', depth: 0 })));
     }
 
@@ -321,15 +351,10 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         keys.push(key);
     }
 
-    if (job.turnUserInput) {
+    if (job.turnUserInput && !job.preserveTtPreset) {
         // Chat-history regex can remove the real turn after Studio adds feedback as a user message.
         const key = `auto_rewrite_${job.id}_player_input`;
-        const inputPrompt = `重写本轮时，以【本轮玩家原话】确定玩家已经说过的话和做过的事。保留原话的否定、疑问、条件和未作出的决定。其他角色可以依照设定回应，玩家的台词、承诺和后续行动由玩家决定。以原话核对初稿和修改意见中提到的玩家言行。
-
-【本轮玩家原话】
-${job.turnUserInput}
-【本轮玩家原话结束】`;
-        ctx.setExtensionPrompt(key, inputPrompt, promptTypes.IN_CHAT, baseDepth, false, promptRoles.SYSTEM);
+        ctx.setExtensionPrompt(key, formatTurnUserInput(job.turnUserInput), promptTypes.IN_CHAT, baseDepth, false, promptRoles.SYSTEM);
         keys.push(key);
     }
 
@@ -337,7 +362,7 @@ ${job.turnUserInput}
 }
 
 export function applyTailRewriterPrompts(chatMessages, job, { substituteParams } = {}) {
-    if (!Array.isArray(chatMessages) || !job?.extraPromptArmed || !job?.extraPromptPlan?.enabled) {
+    if (!Array.isArray(chatMessages) || job?.preserveTtPreset || !job?.extraPromptArmed || !job?.extraPromptPlan?.enabled) {
         return { mutated: false, strippedPrefills: 0, appended: 0 };
     }
 

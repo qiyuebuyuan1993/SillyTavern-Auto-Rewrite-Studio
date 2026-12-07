@@ -1,8 +1,9 @@
 import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
-import { promptManager, settingsToUpdate } from '../../../openai.js';
-import { SWIPE_STATE } from '../../../constants.js';
+import * as chatCompletion from '../../../openai.js';
+import * as promptManagerTypes from '../../../PromptManager.js';
+import { IGNORE_SYMBOL, SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createWorkbenchUI } from './src/workbench-ui.js';
@@ -42,7 +43,9 @@ import {
     applyTailRewriterPrompts,
     buildRewriterPromptPlan,
     clearRewriterExtraPrompts,
+    isTtRewriteAnchor,
     normalizeRewriterPromptSettings,
+    TT_REWRITE_TASK_END,
 } from './src/rewriter-prompt.js';
 import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
@@ -100,8 +103,8 @@ const routing = createModelRouting();
 const presetRouting = createPresetRouting({
     getContext,
     getPresetManager,
-    settingsToUpdate,
-    getPromptManager: () => promptManager,
+    settingsToUpdate: chatCompletion.settingsToUpdate,
+    getPromptManager: () => chatCompletion.promptManager,
 });
 const streamGuard = createStaleStreamGuard();
 
@@ -497,9 +500,34 @@ function setNormalRewriteCseHold(generation) {
 }
 
 function defersAutomaticCharacterAnalysis(chat) {
-    if (!installed || !normalRewriteCseHold) return false;
+    const hold = normalRewriteCseHold;
+    if (!installed || !hold) return false;
     const ctx = getContext();
-    return ctx.chat === chat && chatKey(ctx) === normalRewriteCseHold.key;
+    if (ctx.chat !== chat || chatKey(ctx) !== hold.key) return false;
+    return !(Number.isSafeInteger(hold.releasedCseFloor) && hold.preparedCseFloor === hold.releasedCseFloor);
+}
+
+function releaseEarlierDeferredCse(hold) {
+    if (hold !== normalRewriteCseHold || !running?.generating || running.generationFinished || !sameJob(running)
+        || hold.rewriteFloor == null || hold.releasedCseFloor != null
+        || !Number.isSafeInteger(hold.deferredCseFloor) || hold.deferredCseFloor >= hold.rewriteFloor
+        || hold.preparedCseFloor !== hold.deferredCseFloor) return;
+    hold.releasedCseFloor = hold.deferredCseFloor;
+    diagnostics.record('auto-cse-hold', { phase: 'resumed-during-stream', floor: hold.releasedCseFloor });
+    notifyRewriteActivity();
+}
+
+function allowDeferredCseDuringRewrite(text) {
+    const job = running;
+    const hold = normalRewriteCseHold;
+    const stream = getContext().streamingProcessor;
+    if (!hold || hold.rewriteFloor != null || !job?.automatic || !job.inplace || !job.generating
+        || hold.id !== job.attempt.cycleId || !job.nativeStarted || job.stopRequested
+        || stream?.type !== 'swipe' || stream.messageId !== job.index || !text?.trim()
+        || !sameJob(job) || !ownsInplace(job)) return;
+    // The owned rewrite already has its model input. Knots still guards the final write.
+    hold.rewriteFloor = job.index;
+    releaseEarlierDeferredCse(hold);
 }
 
 function observeTtGeneration(type) {
@@ -530,6 +558,14 @@ function recordKnotsTiming(chat, details) {
     const ctx = getContext();
     if (ctx.chat !== chat) return;
     const timing = readTimingFields(details);
+    const hold = normalRewriteCseHold;
+    if (hold?.key === chatKey(ctx)) {
+        if (timing.operation === 'cse-prepare' && timing.phase === 'finished') hold.preparedCseFloor = timing.floor;
+        if (timing.operation === 'auto-cse-deferral' && timing.phase === 'deferred') {
+            hold.deferredCseFloor = timing.floor;
+            if (hold.rewriteFloor != null) queueMicrotask(() => releaseEarlierDeferredCse(hold));
+        }
+    }
     if (timing.operation === 'studio-rewrite-blocker') {
         const blocker = JSON.stringify([chatKey(ctx), timing.floor, timing.source]);
         if (blocker === lastRecordedKnotsBlocker) return;
@@ -1005,6 +1041,42 @@ function sameJob(job) {
     return installed && running === job && !job.cancelled && chatKey() === job.key;
 }
 
+function captureTtRewritePrompt(chat, _contextSize, abort, type) {
+    const job = running;
+    if (!job?.preserveTtPreset || !job.generating || type !== job.rewriteRequestType
+        || !sameJob(job) || !ownsInplace(job)) return;
+    const hasAnchor = () => isTtRewriteAnchor(chat, job.turnUserIndex, chatCompletion.CHAT_MESSAGE_ID, IGNORE_SYMBOL);
+    if (!hasAnchor()) {
+        job.ttRewriteError = 'TT 本轮请求缺少对应的玩家原话，无法附入重写任务';
+        abort(true);
+        return;
+    }
+
+    job.restoreTtPromptCollection?.();
+    const manager = chatCompletion.promptManager;
+    const original = manager.getPromptCollection;
+    const restore = () => {
+        if (manager.getPromptCollection === getPromptCollection) manager.getPromptCollection = original;
+    };
+    function getPromptCollection(requestType) {
+        if (requestType !== type) return original.call(this, requestType);
+        restore();
+        const owned = sameJob(job) && ownsInplace(job);
+        job.validateTtRewritePrompt = owned;
+        const collection = original.call(this, requestType);
+        if (owned && hasAnchor() && collection.has('chatHistory')) {
+            collection.add(new promptManagerTypes.Prompt({
+                identifier: `studio-${job.id}`, role: 'user', content: job.ttRewriteTask,
+                injection_position: promptManagerTypes.INJECTION_POSITION.ATTACH_EXISTING,
+                attach_role: 'user', attach_index: -1, attach_side: 'end',
+            }));
+        }
+        return collection;
+    }
+    manager.getPromptCollection = getPromptCollection;
+    job.restoreTtPromptCollection = restore;
+}
+
 async function waitForKnotsWriteWindow(job, ownsTarget, prefix = '', write = null) {
     while (sameJob(job) && ownsTarget()) {
         const reason = knotsRewriteBlocker(getContext(), job.index, job.source);
@@ -1137,7 +1209,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
-    const turnUser = isDual ? null : ctx.chat[findTurnUserInput(ctx.chat, attempt.index).index];
+    const turnUserIndex = findTurnUserInput(ctx.chat, attempt.index).index;
+    const turnUser = ctx.chat[turnUserIndex];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
     const draftCleanupRequested = Boolean(cfg.removeDraftAfterAutoRewrite && automatic);
     const job = {
@@ -1162,7 +1235,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         criticModel: '',
         criticElapsedMs: 0,
         feedbackSummary: feedback,
-        turnUserInput: !turnUser?.extra?.[TEMP] && turnUser?.mes?.trim() ? turnUser.mes : '',
+        turnUserIndex,
+        turnUserInput: !isDual && !turnUser?.extra?.[TEMP] && turnUser?.mes?.trim() ? turnUser.mes : '',
         extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
         extraInjectionKeys: [],
         extraPromptArmed: false,
@@ -1324,7 +1398,17 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         const routeSelection = { ...settings() };
         const independentApi = Boolean(routeSelection.rewriterApiPresetId);
         // Active TT Agent runs use a frozen model connection instead of the transport hook.
-        const nativeRewrite = canRewriteInplace() && !(independentApi && await ttAgentRequiresTransportRewrite());
+        const canUseNative = canRewriteInplace();
+        const ttAgent = canUseNative && await ttAgentRequiresTransportRewrite();
+        const nativeRewrite = canUseNative && !(independentApi && ttAgent);
+        job.preserveTtPreset = Boolean(nativeRewrite && !ttAgent && globalThis.__TAURITAVERN__
+            && typeof chatCompletion.CHAT_MESSAGE_ID === 'symbol'
+            && promptManagerTypes.INJECTION_POSITION?.ATTACH_EXISTING != null
+            && typeof chatCompletion.promptManager?.getPromptCollection === 'function');
+        if (job.preserveTtPreset) {
+            if (turnUserIndex < 0 || turnUser?.extra?.[TEMP]) throw new Error('找不到触发本轮回复的玩家消息，无法附入重写任务');
+            job.turnUserInput = turnUser.mes;
+        }
         if (globalThis.__TAURITAVERN__) {
             const bridge = globalThis.qqj_v3_public_bridge_v1;
             job.reuseKnotsRecall = typeof bridge?.readStudioRewriteRecall === 'function';
@@ -1386,16 +1470,19 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (job.inplace) last = await generateInplace(job);
             else { await getContext().generate('normal', { automatic_trigger: true }); last = getContext().chat.at(-1); }
         } catch (error) {
+            if (job.ttRewriteError) throw new Error(job.ttRewriteError, { cause: error });
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
             clearRewriterExtraPrompts(getContext(), job);
+            job.restoreTtPromptCollection?.();
             // Release connection route before presetRoute triggers saveSettingsDebounced()
             // so MVU waiting periods never persist temporary rewrite connection settings.
             job.route?.release();
             job.presetRoute?.release();
             if (job.replyReceivedAt != null) job.recordSaveStep('host-generation-tail', job.replyReceivedAt);
         }
+        if (job.ttRewriteError) throw new Error(job.ttRewriteError);
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         job.route?.assertApplied?.();
@@ -1597,6 +1684,7 @@ export function enable() {
         disable, willAutoRewriteDraft, isRewriteOutputPending, hasRewriteWork, usesPreparedKnotsRecall,
         defersAutomaticCharacterAnalysis, recordKnotsTiming,
     };
+    globalThis.autoRewriteStudioCaptureTtPrompt = captureTtRewritePrompt;
     const ctx = getContext();
     const { eventTypes: events } = ctx;
     if (globalThis.__TAURITAVERN__) {
@@ -1766,6 +1854,7 @@ export function enable() {
                     running.replyReceived = false;
                     running.nativeStarted = true;
                     running.rewriteRequestType = type;
+                    running.validateTtRewritePrompt = false;
                     updateInplacePrompts(running, type);
                     const curCtx = getContext();
                     applyRewriterExtensionPrompts(curCtx, running, type, {
@@ -1878,6 +1967,18 @@ export function enable() {
         if (running || Number(id) !== currentCtx.chat.length - 1) return;
         if (syncMvuChat(currentCtx.chat[Number(id)])) await currentCtx.saveChat();
     });
+    subscribe(events.STREAM_TOKEN_RECEIVED, allowDeferredCseDuringRewrite);
+    subscribe(events.GENERATE_AFTER_DATA, (data, dryRun) => {
+        const job = running;
+        if (dryRun || !job?.validateTtRewritePrompt || !sameJob(job)) return;
+        job.validateTtRewritePrompt = false;
+        const delivered = Array.isArray(data?.prompt) && data.prompt.some(message => message.role === 'user'
+            && (Array.isArray(message.content) ? message.content.some(part => part?.text?.includes(TT_REWRITE_TASK_END))
+                : message.content?.includes(TT_REWRITE_TASK_END)));
+        if (delivered) return;
+        job.ttRewriteError = 'TT 请求未能容纳本轮重写任务，已保留原稿';
+        core.stopGeneration();
+    });
     subscribe(events.CHAT_COMPLETION_PROMPT_READY, eventData => {
         if (!eventData || eventData.dryRun || !Array.isArray(eventData.chat)) return;
         if (!running || !running.generating || running.cancelled || running.stage !== 'rewrite' || !running.extraPromptArmed) return;
@@ -1894,6 +1995,7 @@ export function enable() {
             ttSaveQueue.sample();
         }
         if (typeof generationId === 'string' && generationId) return;
+        if (running?.ttRewriteError) return;
         clearPending();
         cycle = null;
         const job = running;
@@ -1988,6 +2090,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    if (globalThis.autoRewriteStudioCaptureTtPrompt === captureTtRewritePrompt) delete globalThis.autoRewriteStudioCaptureTtPrompt;
     normalRewriteCseHold = null;
     lastRecordedKnotsBlocker = null;
     notifyRewriteActivity();
@@ -2003,6 +2106,7 @@ export function disable() {
     const job = running;
     if (job) {
         job.cancelled = true;
+        job.restoreTtPromptCollection?.();
         job.criticAbort?.abort();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);

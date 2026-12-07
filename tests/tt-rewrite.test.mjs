@@ -6,12 +6,14 @@ const host = 'globalThis[Symbol.for("studio.tt.test.host")]';
 const stubs = new Map([
     ['/script.js', `
         export let isChatSaving = false;
+        export const swipeState = 0;
         export const setFixtureSaving = value => { isChatSaving = value; };
         export const extension_prompt_types = { IN_CHAT: 1 };
         export const extension_prompt_roles = { USER: 1, ASSISTANT: 2 };
         export const finalizeMessageContent = async () => {};
         export const enqueueChatSave = task => ${host}.enqueueChatSave(task);
         export const waitForGenerationIdle = () => ${host}.waitForGenerationIdle();
+        export const stopGeneration = () => ${host}.stopGeneration();
         function readMetadata() {
             const { lastInContextMessageId, ...metadata } = ${host}.chatMetadata;
             return metadata;
@@ -23,8 +25,12 @@ const stubs = new Map([
     `],
     ['/extensions.js', `export const getContext = () => ${host};`],
     ['/preset-manager.js', 'export const getPresetManager = () => null;'],
-    ['/openai.js', 'export const promptManager = {}, settingsToUpdate = {}, model_list = [], proxies = []; export const getChatCompletionModel = () => "";'],
-    ['/constants.js', 'export const SWIPE_STATE = {}, SWIPE_DIRECTION = {}, SWIPE_SOURCE = {};'],
+    ['/openai.js', `export const CHAT_MESSAGE_ID = Symbol('fixture-message-id');
+        export const promptManager = { getPromptCollection: type => ${host}.getPromptCollection(type) };
+        export const settingsToUpdate = {}, model_list = [], proxies = []; export const getChatCompletionModel = () => '';`],
+    ['/PromptManager.js', `export class Prompt { constructor(fields) { Object.assign(this, fields); } }
+        export const INJECTION_POSITION = { ATTACH_EXISTING: 2 };`],
+    ['/constants.js', 'export const IGNORE_SYMBOL = Symbol(), SWIPE_STATE = { SWIPING: 1, EDITING: 2 }, SWIPE_DIRECTION = {}, SWIPE_SOURCE = {};'],
     ['/chats.js', 'export const hasPendingFileAttachment = () => false;'],
     ['/slash-commands.js', 'export const CONNECT_API_MAP = {};'],
     ['/regex/engine.js', 'export const getRegexedString = text => text; export const regex_placement = {};'],
@@ -53,10 +59,12 @@ const { enable, disable } = await import('../index.js');
 const { prepareInplace, commitInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
 const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
+const { CHAT_MESSAGE_ID, promptManager } = await import('./fixture-host/openai.js');
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
 const veridisDiffs = '__blai_diff_branch_meta';
 const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
-    'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED'].map(name => [name, name]));
+    'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'STREAM_TOKEN_RECEIVED',
+    'GENERATE_AFTER_DATA', 'CHAT_COMPLETION_PROMPT_READY'].map(name => [name, name]));
 
 function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
     const listeners = new Map();
@@ -161,6 +169,82 @@ test('reserves the next automatic normal rewrite through host finalization and r
     ctx.extensionSettings.rewrite_writer.auto = false;
     await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
     assert.equal(held(), false, 'disabled automatic rewriting never reserves the normal reply');
+});
+
+test('owned TT rewrite appends to the request user row and resumes only the earlier deferred CSE', { timeout: 3000 }, async t => {
+    const { ctx } = makeHost();
+    const originalCollection = promptManager.getPromptCollection;
+    const preset = Object.freeze(['main', 'chatHistory', 'prefill']);
+    ctx.getPromptCollection = () => ({ rows: [...preset], has: id => preset.includes(id), add(prompt) { this.rows.push(prompt); } });
+    const result = Promise.withResolvers();
+    const saved = Promise.withResolvers();
+    const firstReply = { is_user: false, mes: '本轮初稿', swipe_id: 0, swipes: ['本轮初稿'], swipe_info: [{ extra: {} }], extra: {} };
+    ctx.eventSource.on('auto-rewrite-studio:rewrite-saved', saved.resolve);
+    ctx.stopGeneration = () => { result.reject(new Error('TT unexpectedly stopped')); };
+    ctx.swipe = { async to() {
+        try {
+            firstReply.swipe_id = 1;
+            await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+            const projected = ctx.chat.slice(0, 3).map((row, index) => ({ ...row, [CHAT_MESSAGE_ID]: index }));
+            globalThis.autoRewriteStudioCaptureTtPrompt(projected, 1024, () => assert.fail('anchor was not accepted'), 'swipe');
+            assert.deepEqual(promptManager.getPromptCollection('quiet').rows, preset);
+            const collection = promptManager.getPromptCollection('swipe');
+            assert.equal(promptManager.getPromptCollection, originalCollection);
+            assert.deepEqual(collection.rows.slice(0, -1), preset);
+            const task = collection.rows.at(-1);
+            assert.deepEqual([task.injection_position, task.attach_role, task.attach_index], [2, 'user', -1]);
+            assert.match(task.content, /输入原话[\s\S]*本轮初稿[\s\S]*额外提示/);
+            assert.equal(projected.at(-1).mes, '输入原话');
+            const prompt = [{ role: 'user', content: `${projected.at(-1).mes}\n\n${task.content}` }, { role: 'assistant', content: '原有预填' }];
+            await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY, { chat: prompt });
+            assert.deepEqual(prompt.map(row => row.role), ['user', 'assistant']);
+            await ctx.eventSource.emit(eventTypes.GENERATE_AFTER_DATA, { prompt }, false);
+
+            const bridge = globalThis[runtime];
+            const held = () => bridge.defersAutomaticCharacterAnalysis(ctx.chat);
+            assert.equal(held(), true, 'prompt assembly does not release CSE');
+            ctx.streamingProcessor = { type: 'swipe', messageId: 2 };
+            await ctx.eventSource.emit(eventTypes.STREAM_TOKEN_RECEIVED, '非本楼');
+            ctx.streamingProcessor.messageId = 3;
+            await ctx.eventSource.emit(eventTypes.STREAM_TOKEN_RECEIVED, '');
+            assert.equal(held(), true);
+            await ctx.eventSource.emit(eventTypes.STREAM_TOKEN_RECEIVED, 'Studio 成稿');
+            assert.equal(held(), false);
+            bridge.recordKnotsTiming(ctx.chat, { operation: 'cse-prepare', phase: 'finished', floor: 3 });
+            assert.equal(held(), true, 'CSE for the current floor still waits');
+            ctx.streamingProcessor = null;
+            firstReply.mes = 'Studio 成稿';
+            firstReply.swipes.push(firstReply.mes);
+            firstReply.swipe_info.push({ extra: {} });
+            result.resolve();
+        } catch (error) {
+            result.reject(error);
+            throw error;
+        }
+    } };
+    ctx.extensionSettings.rewrite_writer.rewriterPrompt = {
+        enabled: true, stripTrailingPrefill: true,
+        entries: [{ enabled: true, position: 'after_all', role: 'system', scope: 'both', content: '额外提示' }],
+    };
+    const idle = Promise.withResolvers();
+    ctx.waitForGenerationIdle = () => idle.promise;
+    enable();
+    t.after(disable);
+    ctx.chat.push({ is_user: true, mes: '输入原话' });
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    const bridge = globalThis[runtime];
+    bridge.recordKnotsTiming(ctx.chat, { operation: 'cse-prepare', phase: 'finished', floor: 1 });
+    bridge.recordKnotsTiming(ctx.chat, { operation: 'auto-cse-deferral', phase: 'deferred', floor: 1 });
+    ctx.chat.push(firstReply);
+    await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 3, 'normal');
+    idle.resolve();
+    await result.promise;
+    assert.equal((await saved.promise).messageId, 3);
+    await new Promise(setImmediate);
+    assert.equal(bridge.defersAutomaticCharacterAnalysis(ctx.chat), false, 'holding ends with the rewrite');
+    assert.deepEqual(preset, ['main', 'chatHistory', 'prefill']);
+    assert.deepEqual(ctx.extensionPrompts, {});
+    assert.equal(ctx.chat[2].mes, '输入原话');
 });
 
 test('copies the stock TT queue, API timings and Knots stages together', async t => {

@@ -8,6 +8,7 @@
     "requires": [],
     "optional": [],
     "js": "index.js",
+    "generate_interceptor": "autoRewriteStudioCaptureTtPrompt",
     "css": "style.css",
     "hooks": {
         "enable": "enable",
