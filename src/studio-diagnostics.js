@@ -15,6 +15,7 @@ const SAVE_FIELD_NAMES = new Set([
     '__blai_diff_branch_meta', 'originalMes', 'aiMes', 'programMes', 'reverted', 'aiUnchanged', 'message',
 ]);
 const GENERATION_TYPES = ['normal', 'swipe', 'regenerate', 'continue', 'quiet', 'impersonate'];
+const MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 const STATUS_PREFIXES = [
     ['重写稿已收到 · 千千结', 'waiting-memory-to-save'],
     ['重写稿已收到 · 等待千千结', 'waiting-memory-to-save'],
@@ -168,6 +169,29 @@ export function readTtRequestStructure(data, manager) {
     };
 }
 
+function compareTtMessageRoles(before, after) {
+    if (!before || !after) return { messageRoleOrder: 'unverified' };
+    const sharedLength = Math.min(before.length, after.length);
+    let index = 0;
+    while (index < sharedLength && before[index] === after[index]) index++;
+    if (index === before.length && index === after.length) return { messageRoleOrder: 'unchanged' };
+
+    const roleAt = roles => {
+        if (index >= roles.length) return null;
+        return MESSAGE_ROLES.has(roles[index]) ? roles[index] : 'other';
+    };
+    return {
+        messageRoleOrder: 'changed',
+        messageRoleDifference: {
+            position: index + 1,
+            beforeRole: roleAt(before),
+            afterRole: roleAt(after),
+            beforeCount: before.length,
+            afterCount: after.length,
+        },
+    };
+}
+
 export function compareTtRequestStructure(draft, rewrite) {
     const compare = (before, after) => {
         if (!before || !after) return 'unverified';
@@ -177,7 +201,7 @@ export function compareTtRequestStructure(draft, rewrite) {
     return {
         reference: draft ? 'same-turn-draft' : 'unavailable',
         presetEntries: compare(draft?.presetEntries, rewrite?.presetEntries),
-        messageRoleOrder: compare(draft?.messageRoleOrder, rewrite?.messageRoleOrder),
+        ...compareTtMessageRoles(draft?.messageRoleOrder, rewrite?.messageRoleOrder),
         trailingPrefill: compare(draft?.trailingPrefill, rewrite?.trailingPrefill),
     };
 }

@@ -289,8 +289,18 @@ test('TT request structure detects changed entries, roles, and prefill independe
     assert.equal(compareTtRequestStructure(draft, shape({ assistant_prefill: 'Different prefill' })).trailingPrefill, 'changed');
     const reordered = [request.messages[1], request.messages[0], request.messages[2]];
     assert.deepEqual(compareTtRequestStructure(draft, shape({ messages: reordered })), {
-        reference: 'same-turn-draft', presetEntries: 'unchanged', messageRoleOrder: 'changed', trailingPrefill: 'unchanged',
+        reference: 'same-turn-draft', presetEntries: 'unchanged', messageRoleOrder: 'changed',
+        messageRoleDifference: { position: 1, beforeRole: 'system', afterRole: 'user', beforeCount: 3, afterCount: 3 },
+        trailingPrefill: 'unchanged',
     });
+    const shorter = shape({ messages: request.messages.slice(0, -1) });
+    assert.deepEqual(compareTtRequestStructure(draft, shorter).messageRoleDifference,
+        { position: 3, beforeRole: 'assistant', afterRole: null, beforeCount: 3, afterCount: 2 });
+    assert.deepEqual(compareTtRequestStructure(shorter, draft).messageRoleDifference,
+        { position: 3, beforeRole: null, afterRole: 'assistant', beforeCount: 2, afterCount: 3 });
+    const unknownRole = shape({ messages: [request.messages[0], { role: 'private preset text' }, request.messages[2]] });
+    assert.deepEqual(compareTtRequestStructure(draft, unknownRole).messageRoleDifference,
+        { position: 2, beforeRole: 'user', afterRole: 'other', beforeCount: 3, afterCount: 3 });
     ctx.presetOrder[0].enabled = false;
     assert.deepEqual(compareTtRequestStructure(draft, shape({ type: 'swipe' })), {
         reference: 'same-turn-draft', presetEntries: 'changed', messageRoleOrder: 'unchanged', trailingPrefill: 'unchanged',

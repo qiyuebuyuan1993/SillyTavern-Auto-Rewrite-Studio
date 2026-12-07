@@ -326,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.1-tt.12</strong> TT 原生重写的消息角色顺序发生变化时，「状态诊断」会标出首个不同的位置、首稿与重写在该位置的角色，以及两次请求各自的消息数。新增字段只记录结构。</p>
                 <p><strong>5.2.1-tt.11</strong> TT 单聊原生重写的「状态诊断」新增本轮结构核对。它对照首稿和重写的预设条目、消息角色顺序及末尾预填，并检查「跳过思维链」指令是否进入重写请求。诊断只输出核对结果。</p>
-                <p><strong>5.2.1-tt.10</strong> TT 单聊的原生重写会把首稿、修改意见和 Studio 附加提示附在本轮玩家消息后，保留预设条目、消息角色顺序和末尾预填充。开启自动重写时，千千结已暂缓的较早楼层人物分析可在 Studio 收到首个正文片段后接续。</p>
               </div>
             </details>
           </section>
