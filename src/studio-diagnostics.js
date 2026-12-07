@@ -1,4 +1,9 @@
 const EVENT_LIMIT = 40;
+export const TT_QUEUE_SAMPLE_MS = 100;
+const TT_REQUEST_INDEX_WAIT_MS = 1000;
+const TIMING_NUMBERS = ['startedAt', 'finishedAt', 'runMs', 'floor',
+    'inputThroughFloor', 'attempts', 'attemptStartedAt', 'attemptEndedAt'];
+const TIMING_LABELS = ['operation', 'phase', 'source', 'generationType', 'outcome'];
 const SAVE_FIELD_LIMIT = 12;
 const SAVE_FIELD_NAMES = new Set([
     'mes', 'is_user', 'is_system', 'name', 'role', 'title', 'force_avatar', 'send_date', 'gen_started', 'gen_finished',
@@ -173,17 +178,106 @@ export function describeSavedFieldChanges(before, after) {
     return fields.length ? fields : [{ path: '$', change: 'changed' }];
 }
 
-export function createStudioDiagnostics() {
+export function createStudioDiagnostics(eventLimit = EVENT_LIMIT) {
     let events = [];
+    let droppedEvents = 0;
     return {
-        record(event, details = {}) {
+        record(event, details = {}, at = Date.now()) {
             const entry = { event, ...details };
             const previous = events.at(-1);
             if (previous && JSON.stringify(previous.entry) === JSON.stringify(entry)) return;
-            events.push({ at: Date.now(), entry });
-            if (events.length > EVENT_LIMIT) events.shift();
+            events.push({ at, entry });
+            if (events.length > eventLimit) {
+                events.shift();
+                droppedEvents += 1;
+            }
         },
         list: () => events.map(({ at, entry }) => ({ at, ...entry })),
-        reset: () => { events = []; },
+        dropped: () => droppedEvents,
+        reset: () => { events = []; droppedEvents = 0; },
     };
+}
+
+export function readTimingFields(detail) {
+    const safe = {};
+    for (const name of TIMING_NUMBERS) {
+        if (Number.isSafeInteger(detail?.[name]) && detail[name] >= 0) safe[name] = detail[name];
+    }
+    for (const name of TIMING_LABELS) {
+        if (typeof detail?.[name] === 'string' && /^[\w.:-]{1,100}$/.test(detail[name])) safe[name] = detail[name];
+    }
+    return safe;
+}
+
+// Record busy intervals from the queue flag exposed by stock TT.
+export function createTtSaveQueueObserver({ readBusy, isActive, record }) {
+    let timer;
+    let wasBusy;
+    let busySince;
+
+    function stop() {
+        clearInterval(timer);
+        timer = undefined;
+        wasBusy = undefined;
+        busySince = undefined;
+    }
+
+    function sample() {
+        if (timer === undefined) return;
+        const busy = Boolean(readBusy());
+        if (busy !== wasBusy) {
+            const at = Date.now();
+            if (busy) {
+                busySince = at;
+                record({ phase: 'busy', startedAt: at, ...(wasBusy === undefined ? { alreadyBusy: true } : {}) }, at);
+            } else {
+                record({ phase: 'idle', ...(busySince === undefined ? {} : {
+                    startedAt: busySince, finishedAt: at, runMs: at - busySince,
+                }) }, at);
+                busySince = undefined;
+            }
+            wasBusy = busy;
+        }
+        if (!busy && !isActive()) stop();
+    }
+
+    return {
+        start() {
+            if (timer === undefined) timer = setInterval(sample, TT_QUEUE_SAMPLE_MS);
+            sample();
+        },
+        sample,
+        stop,
+    };
+}
+
+export async function readTtRequestTimings(logs, fromAt, throughAt) {
+    if (!Number.isSafeInteger(fromAt)) return { status: 'no-window' };
+    if (typeof logs?.index !== 'function') return { status: 'unavailable', fromAt, throughAt };
+    let timeout;
+    try {
+        const entries = await Promise.race([
+            logs.index({ limit: 128 }),
+            new Promise(resolve => { timeout = setTimeout(() => resolve(undefined), TT_REQUEST_INDEX_WAIT_MS); }),
+        ]);
+        if (entries === undefined) return { status: 'timed-out', fromAt, throughAt };
+        const requests = entries.flatMap(entry => {
+            const { id, timestampMs, durationMs, source, ok, stream } = entry;
+            if (!Number.isSafeInteger(timestampMs) || !Number.isSafeInteger(durationMs) || durationMs < 0) return [];
+            const finishedAt = timestampMs + durationMs;
+            if (finishedAt > throughAt || finishedAt < fromAt) return [];
+            return [{
+                id: Number.isSafeInteger(id) ? id : undefined,
+                startedAt: timestampMs, finishedAt, durationMs,
+                source: typeof source === 'string' && /^[a-z][a-z0-9_-]{0,31}$/i.test(source) ? source : undefined,
+                ok: typeof ok === 'boolean' ? ok : undefined,
+                stream: typeof stream === 'boolean' ? stream : undefined,
+            }];
+        }).sort((left, right) => left.startedAt - right.startedAt);
+        return { status: 'observed', fromAt, throughAt, requests };
+    } catch {
+        return { status: 'read-failed', fromAt, throughAt };
+    } finally {
+        clearTimeout(timeout);
+    }
 }

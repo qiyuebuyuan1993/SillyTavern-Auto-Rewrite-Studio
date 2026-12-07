@@ -48,6 +48,10 @@ import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     createStudioDiagnostics,
+    createTtSaveQueueObserver,
+    readTtRequestTimings,
+    readTimingFields,
+    TT_QUEUE_SAMPLE_MS,
     describeStudioConfig,
     describeStudioError,
     describeStudioGeneration,
@@ -71,6 +75,8 @@ const LEGACY_FEEDBACK_SIGNATURE = '先谈谈你的分析，1500字左右，使�
 let installed = false;
 let ui;
 let cycle;
+let normalRewriteCseHold;
+let lastRecordedKnotsBlocker;
 let pending;
 let starting;
 let running;
@@ -80,7 +86,14 @@ let sequence = 0;
 let mvuReadyAt = 0;
 let status = '等待下一次生成';
 let diagnosticStatus = 'idle';
-const diagnostics = createStudioDiagnostics();
+let observedTtGeneration;
+let observedKnotsWrite = false;
+const diagnostics = createStudioDiagnostics(512);
+const ttSaveQueue = createTtSaveQueueObserver({
+    readBusy: () => core.isChatSaving,
+    isActive: () => Boolean(observedTtGeneration || pending || starting || running || observedKnotsWrite),
+    record: (details, at) => diagnostics.record('tt-save-queue', details, at),
+});
 const subscriptions = [];
 const quickDrafts = new Map();
 const routing = createModelRouting();
@@ -365,7 +378,10 @@ function knotsRewriteBlocker(ctx, messageId, message) {
     if (!globalThis.__TAURITAVERN__ || typeof bridge?.getStudioRewriteBlocker !== 'function') return undefined;
     try {
         const reason = bridge.getStudioRewriteBlocker({ chat: ctx.chat, messageId, message });
-        if (typeof reason === 'string') return reason;
+        if (typeof reason === 'string') {
+            if (!reason) lastRecordedKnotsBlocker = null;
+            return reason;
+        }
     } catch { /* Keep the existing busy check when the bridge cannot answer. */ }
     return knotsBusyReason();
 }
@@ -400,18 +416,26 @@ async function readDiagnostics(floorIndex) {
     const task = inChat && running?.key === key ? running : null;
     const queued = inChat && pending?.key === key ? pending : null;
     const generation = inChat && cycle?.key === key ? cycle : null;
-    return {
+    ttSaveQueue.sample();
+    const events = inChat ? diagnostics.list() : [];
+    const at = Date.now();
+    const isTt = Boolean(globalThis.__TAURITAVERN__);
+    const latestManualRewrite = events.findLast(event => event.event === 'rewrite-started'
+        && event.floor === index && event.automatic === false);
+    const timingStart = Math.max(generation?.startedAt ?? 0, latestManualRewrite?.at ?? 0) || null;
+    const snapshot = {
         formatVersion: 1,
         studioVersion: CURRENT_VERSION,
-        capturedAt: new Date().toISOString(),
+        capturedAt: new Date(at).toISOString(),
         host: {
-            platform: globalThis.__TAURITAVERN__ ? 'TT' : 'SillyTavern',
+            platform: isTt ? 'TT' : 'SillyTavern',
             chatCompletion: current.mainApi === 'openai',
             singleChat: isSingleChat(current),
             chatSaving: Boolean(core.isChatSaving),
             generating: Boolean(core.is_send_press),
             composerBusy: composerBusy(),
             generationIdleApi: typeof core.waitForGenerationIdle === 'function',
+            ...(isTt && typeof core.isChatSaving === 'boolean' ? { queueSampleMs: TT_QUEUE_SAMPLE_MS } : {}),
             messageWriteCoordinator: globalThis[Symbol.for('st.message-write-coordinator.v1')]?.version === 1,
             knotsBridge: typeof globalThis.qqj_v3_public_bridge_v1?.getStudioRewriteBlocker === 'function',
             knotsBusyUi: Boolean(knotsBusyReason()),
@@ -422,7 +446,7 @@ async function readDiagnostics(floorIndex) {
             status: diagnosticStatus,
             generation: generation ? { type: describeStudioGeneration(generation.type), eligible: generation.eligible,
                 detectedNewPage: Number.isInteger(generation.newSwipeId) ? generation.newSwipeId + 1 : null,
-                attempted: generation.attempted } : null,
+                attempted: generation.attempted, startedAt: generation.startedAt } : null,
             queued: queued ? { floor: queued.index, sourcePage: queued.swipeId + 1, draftProven: queued.removableDraft,
                 waiting: describeStudioStatus(queued.waitReason), writesSettled: Boolean(queued.writesSettled) } : null,
             active: task ? { floor: task.index, sourcePage: task.attempt.swipeId + 1, automatic: task.automatic,
@@ -431,8 +455,12 @@ async function readDiagnostics(floorIndex) {
         },
         floor: readStudioFloorDiagnostic(message, index, REVISION),
         ...(swipeReadError ? { swipeReadError } : {}),
-        events: diagnostics.list(),
+        eventsDropped: inChat ? diagnostics.dropped() : 0,
+        events,
     };
+    if (isTt) snapshot.ttRequestTiming = await readTtRequestTimings(
+        globalThis.__TAURITAVERN__?.api?.dev?.llmApiLogs, timingStart, at);
+    return snapshot;
 }
 
 async function diagnoseOperation(event, run) {
@@ -450,13 +478,69 @@ function clearPending() {
     scheduler?.cancel();
     cycle?.notice?.finish(false);
     if (cycle) cycle.notice = null;
-    if (!pending) return;
+    const hadPending = Boolean(pending);
     pending = null;
-    notifyRewriteActivity();
+    if (normalRewriteCseHold && !normalRewriteCseHold.attempted) setNormalRewriteCseHold(null);
+    else if (hadPending) notifyRewriteActivity();
 }
 
 function notifyRewriteActivity() {
-    if (globalThis.__TAURITAVERN__) globalThis.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+    if (!globalThis.__TAURITAVERN__) return;
+    if (installed && (pending || starting || running)) ttSaveQueue.start();
+    globalThis.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+}
+
+function setNormalRewriteCseHold(generation) {
+    normalRewriteCseHold = generation;
+    diagnostics.record('auto-cse-hold', { phase: generation ? 'started' : 'finished' });
+    notifyRewriteActivity();
+}
+
+function defersAutomaticCharacterAnalysis(chat) {
+    if (!installed || !normalRewriteCseHold) return false;
+    const ctx = getContext();
+    return ctx.chat === chat && chatKey(ctx) === normalRewriteCseHold.key;
+}
+
+function observeTtGeneration(type) {
+    if (!globalThis.__TAURITAVERN__ || type === 'quiet') return;
+    const generation = { generationType: describeStudioGeneration(type) };
+    observedTtGeneration = generation;
+    diagnostics.record('tt-host-event', { operation: 'generation-started', ...generation,
+        source: running ? 'studio' : 'chat' });
+    ttSaveQueue.start();
+    if (typeof core.waitForGenerationIdle === 'function') {
+        void core.waitForGenerationIdle().then(() => {
+            if (observedTtGeneration !== generation) return;
+            observedTtGeneration = null;
+            diagnostics.record('tt-host-event', { operation: 'generation-idle', ...generation });
+            ttSaveQueue.sample();
+        });
+    }
+}
+
+function stopTtObservation() {
+    observedTtGeneration = null;
+    observedKnotsWrite = false;
+    ttSaveQueue.stop();
+}
+
+function recordKnotsTiming(chat, details) {
+    if (!installed || !globalThis.__TAURITAVERN__) return;
+    const ctx = getContext();
+    if (ctx.chat !== chat) return;
+    const timing = readTimingFields(details);
+    if (timing.operation === 'studio-rewrite-blocker') {
+        const blocker = JSON.stringify([chatKey(ctx), timing.floor, timing.source]);
+        if (blocker === lastRecordedKnotsBlocker) return;
+        lastRecordedKnotsBlocker = blocker;
+    }
+    diagnostics.record('knots-step', timing);
+    if (timing.operation === 'cse-verify-and-save') {
+        observedKnotsWrite = timing.phase === 'started';
+        if (observedKnotsWrite) ttSaveQueue.start();
+        else ttSaveQueue.sample();
+    }
 }
 
 function hasRewriteWork(chat) {
@@ -812,6 +896,7 @@ function drainQueue() {
     }
     const blockedBy = rewriteBlocker(ctx);
     if (blockedBy || composerBusy()) {
+        lastRecordedKnotsBlocker = null;
         diagnostics.record('queue-wait', { floor: attempt.index, reason: blockedBy ? describeStudioStatus(blockedBy) : 'composer' });
         ui?.refresh();
         scheduler?.retry();
@@ -848,7 +933,9 @@ function drainQueue() {
     const notice = cycle.notice;
     cycle.notice = null;
     clearPending();
-    void rewrite(attempt, true, notice);
+    void rewrite(attempt, true, notice).finally(() => {
+        if (normalRewriteCseHold?.id === attempt.cycleId) setNormalRewriteCseHold(null);
+    });
 }
 
 async function waitForReplyWrites(ctx, attempt) {
@@ -906,8 +993,12 @@ function willAutoRewriteDraft(chat, messageIndex, message) {
         || message.is_user || message.is_system || (pending && !matches(pending, ctx, false))) return false;
     const attempt = { index: messageIndex, message, swipeId: message.swipe_id ?? 0 };
     if (cycle.firstReply ? attempt.index < cycle.startLength : !isNewAutomaticDraft(attempt, cycle)) return false;
-    if (cfg.rewriterApiPresetId && routing.describe(cfg).error) return false;
-    return cfg.pipelineMode === 'dual' || Boolean(quickDrafts.get(cycle.key)?.text.trim() || composedFeedback(cfg).text);
+    return hasAutomaticRewriteInput(cfg, cycle.key);
+}
+
+function hasAutomaticRewriteInput(cfg, key) {
+    if (!cfg?.auto || (cfg.rewriterApiPresetId && routing.describe(cfg).error)) return false;
+    return cfg.pipelineMode === 'dual' || Boolean(quickDrafts.get(key)?.text.trim() || composedFeedback(cfg).text);
 }
 
 function sameJob(job) {
@@ -1502,9 +1593,36 @@ export function enable() {
     const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft, isRewriteOutputPending, hasRewriteWork, usesPreparedKnotsRecall };
+    globalThis[STUDIO_RUNTIME] = {
+        disable, willAutoRewriteDraft, isRewriteOutputPending, hasRewriteWork, usesPreparedKnotsRecall,
+        defersAutomaticCharacterAnalysis, recordKnotsTiming,
+    };
     const ctx = getContext();
     const { eventTypes: events } = ctx;
+    if (globalThis.__TAURITAVERN__) {
+        for (const [eventName, operation] of [
+            [events.MESSAGE_SENT, 'message-sent'],
+            [events.MESSAGE_RECEIVED, 'message-received'],
+            [events.CHARACTER_MESSAGE_RENDERED, 'character-message-rendered'],
+            [events.ITEMIZED_PROMPTS_SAVED, 'itemized-prompts-saved'],
+            [events.CHAT_COMPLETION_PROMPT_READY, 'chat-completion-prompt-ready'],
+            [events.GENERATE_AFTER_COMBINE_PROMPTS, 'combined-prompts'],
+            [events.GENERATE_AFTER_DATA, 'prepared-generation-data'],
+            [events.CHAT_COMPLETION_SETTINGS_READY, 'chat-completion-settings-ready'],
+        ]) {
+            subscribe(eventName, (floor, type) => {
+                ttSaveQueue.sample();
+                diagnostics.record('tt-host-event', readTimingFields({
+                    operation, floor, generationType: typeof type === 'string' ? describeStudioGeneration(type) : undefined,
+                }));
+            });
+        }
+        subscribe(events.GENERATION_AFTER_COMMANDS, (type, _options, dryRun) => {
+            if (!dryRun) diagnostics.record('tt-host-event', {
+                operation: 'generation-after-commands', generationType: describeStudioGeneration(type),
+            });
+        });
+    }
     if (tookOverLegacy) {
         setTimeout(() => {
             globalThis.toastr?.warning(
@@ -1618,6 +1736,7 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
+        observeTtGeneration(type);
         storyOracleBridge?.ensureOrder(getContext());
         if (running && mvuBusy()) {
             if (running?.inplace) clearInplacePrompts(running);
@@ -1693,6 +1812,7 @@ export function enable() {
             : null;
         cycle = {
             id: ++sequence,
+            startedAt: Date.now(),
             key: chatKey(ctx),
             startLength: ctx.chat.length,
             startTail,
@@ -1704,6 +1824,17 @@ export function enable() {
         };
         diagnostics.record('host-generation', { type: describeStudioGeneration(type),
             eligible: cycle.eligible, auto: Boolean(settings().auto) });
+        if (globalThis.__TAURITAVERN__ && typeof core.waitForGenerationIdle === 'function'
+            && cycle.firstReply && cycle.eligible && hasAutomaticRewriteInput(settings(), cycle.key)) {
+            const generation = cycle;
+            setNormalRewriteCseHold(generation);
+            // TT can signal GENERATION_ENDED before rendering the draft. Release here only if it never queued.
+            void core.waitForGenerationIdle().then(() => {
+                if (normalRewriteCseHold === generation && !generation.attempted && pending?.cycleId !== generation.id) {
+                    setNormalRewriteCseHold(null);
+                }
+            });
+        }
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
@@ -1719,6 +1850,11 @@ export function enable() {
     });
     subscribe(events.CHARACTER_MESSAGE_RENDERED || events.MESSAGE_RECEIVED, captureAutomaticReply);
     subscribe(events.GENERATION_ENDED, () => {
+        if (globalThis.__TAURITAVERN__ && observedTtGeneration) {
+            diagnostics.record('tt-host-event', { operation: 'generation-ended-signal', ...observedTtGeneration });
+            if (typeof core.waitForGenerationIdle !== 'function') observedTtGeneration = null;
+            ttSaveQueue.sample();
+        }
         if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh();
         queue();
@@ -1752,6 +1888,11 @@ export function enable() {
         });
     });
     subscribe(events.GENERATION_STOPPED, generationId => {
+        if (globalThis.__TAURITAVERN__ && observedTtGeneration) {
+            diagnostics.record('tt-host-event', { operation: 'generation-stopped', ...observedTtGeneration });
+            if (typeof core.waitForGenerationIdle !== 'function') observedTtGeneration = null;
+            ttSaveQueue.sample();
+        }
         if (typeof generationId === 'string' && generationId) return;
         clearPending();
         cycle = null;
@@ -1794,7 +1935,10 @@ export function enable() {
         events.CONNECTION_PROFILE_LOADED,
     ]) {
         subscribe(type, () => {
-            if (type === events.CHAT_CHANGED) diagnostics.reset();
+            if (type === events.CHAT_CHANGED) {
+                stopTtObservation();
+                diagnostics.reset();
+            }
             clearPending();
             cycle = null;
             if (running) {
@@ -1844,7 +1988,10 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    normalRewriteCseHold = null;
+    lastRecordedKnotsBlocker = null;
     notifyRewriteActivity();
+    stopTtObservation();
     streamGuard.reset();
     clearPending();
     cycle = null;

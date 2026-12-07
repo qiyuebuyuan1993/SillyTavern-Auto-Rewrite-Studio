@@ -11,6 +11,7 @@ const stubs = new Map([
         export const extension_prompt_roles = { USER: 1, ASSISTANT: 2 };
         export const finalizeMessageContent = async () => {};
         export const enqueueChatSave = task => ${host}.enqueueChatSave(task);
+        export const waitForGenerationIdle = () => ${host}.waitForGenerationIdle();
         function readMetadata() {
             const { lastInContextMessageId, ...metadata } = ${host}.chatMetadata;
             return metadata;
@@ -27,7 +28,10 @@ const stubs = new Map([
     ['/chats.js', 'export const hasPendingFileAttachment = () => false;'],
     ['/slash-commands.js', 'export const CONNECT_API_MAP = {};'],
     ['/regex/engine.js', 'export const getRegexedString = text => text; export const regex_placement = {};'],
-    ['/src/workbench-ui.js', 'export const createWorkbenchUI = () => ({ install() {}, refresh() {}, sync() {}, dispose() {} });'],
+    ['/src/workbench-ui.js', `export const createWorkbenchUI = ({ readDiagnostics }) => {
+        ${host}.readDiagnostics = readDiagnostics;
+        return { install() {}, refresh() {}, sync() {}, dispose() {} };
+    };`],
 ]);
 registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -51,7 +55,7 @@ const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
 const veridisDiffs = '__blai_diff_branch_meta';
-const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
+const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
     'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED'].map(name => [name, name]));
 
 function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
@@ -65,6 +69,7 @@ function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
         chat: [{ is_user: true, mes: '原始输入' }, source], chatMetadata: {}, extensionPrompts: {},
         extensionSettings: { rewrite_writer: { auto: true, pipelineMode: 'unified' } },
         saveSettingsDebounced() {}, substituteParams: value => value, addOneMessage() {},
+        waitForGenerationIdle: async () => {},
         setExtensionPrompt(key, value) { this.extensionPrompts[key] = value; },
         async saveChat() { states.push(structuredClone({ chat: this.chat, metadata: this.chatMetadata })); },
         eventSource: {
@@ -122,6 +127,104 @@ test('first replies and regenerated replies still respect their own generation i
     assert.equal(globalThis[runtime].willAutoRewriteDraft(ctx.chat, 3, first), true);
     ctx.extensionSettings.rewrite_writer.auto = false;
     assert.equal(globalThis[runtime].willAutoRewriteDraft(ctx.chat, 3, first), false);
+});
+
+test('reserves the next automatic normal rewrite through host finalization and releases an abandoned draft', async t => {
+    const { ctx } = makeHost({ saving: true });
+    let idle = Promise.withResolvers();
+    ctx.waitForGenerationIdle = () => idle.promise;
+    enable();
+    t.after(disable);
+    const held = () => globalThis[runtime].defersAutomaticCharacterAnalysis(ctx.chat);
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+    assert.equal(held(), false);
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    assert.equal(held(), true);
+    assert.equal(globalThis[runtime].defersAutomaticCharacterAnalysis([]), false);
+    await ctx.eventSource.emit(eventTypes.GENERATION_ENDED);
+    assert.equal(held(), true, 'the early TT event precedes rendering and saving');
+    idle.resolve();
+    await idle.promise;
+    assert.equal(held(), false, 'an idle generation without a draft releases the reservation');
+
+    idle = Promise.withResolvers();
+    ctx.chat.push({ is_user: true, mes: '新输入' });
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    ctx.chat.push({ is_user: false, mes: '新首稿' });
+    await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 3, 'normal');
+    idle.resolve();
+    await idle.promise;
+    assert.equal(held(), true, 'a queued draft retains the reservation after host finalization');
+    await ctx.eventSource.emit(eventTypes.GENERATION_STOPPED);
+    assert.equal(held(), false);
+
+    ctx.extensionSettings.rewrite_writer.auto = false;
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    assert.equal(held(), false, 'disabled automatic rewriting never reserves the normal reply');
+});
+
+test('copies the stock TT queue, API timings and Knots stages together', async t => {
+    const start = 1_800_000_000_000;
+    t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: start });
+    const { ctx } = makeHost();
+    const idle = Promise.withResolvers();
+    ctx.waitForGenerationIdle = () => idle.promise;
+    const makeLog = (id, timestampMs, durationMs) => ({
+        id, timestampMs, durationMs, ok: true, source: 'openai', stream: id === 1,
+        model: 'fixture private model', endpoint: 'fixture private endpoint', body: 'fixture private request',
+    });
+    globalThis.__TAURITAVERN__.api = { dev: { llmApiLogs: {
+        index: async () => [makeLog(3, start + 80, 150), makeLog(9, start + 700, 1),
+            makeLog(1, start - 50, 250), makeLog(8, start - 200, 20)],
+        getRaw: () => assert.fail('status export must use the timing index'),
+    } } };
+    enable();
+    t.after(disable);
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    t.mock.timers.tick(100);
+    setFixtureSaving(true);
+    t.mock.timers.tick(100);
+    await ctx.eventSource.emit(eventTypes.GENERATION_ENDED);
+    t.mock.timers.tick(300);
+    setFixtureSaving(false);
+    t.mock.timers.tick(100);
+    idle.resolve();
+    await idle.promise;
+
+    const blocker = { operation: 'studio-rewrite-blocker', phase: 'waiting', source: 'foundation', floor: 1 };
+    globalThis[runtime].recordKnotsTiming(ctx.chat, blocker);
+    globalThis[runtime].recordKnotsTiming(ctx.chat, { operation: 'recall', phase: 'finished' });
+    globalThis[runtime].recordKnotsTiming(ctx.chat, blocker);
+    globalThis[runtime].recordKnotsTiming(ctx.chat, { operation: 'auto-cse-deferral', phase: 'deferred', floor: 1,
+        prompt: 'fixture private prompt' });
+    const diagnosis = await ctx.readDiagnostics(1);
+    assert.equal(diagnosis.host.queueSampleMs, 100);
+    assert.equal(diagnosis.events.filter(row => row.operation === 'studio-rewrite-blocker').length, 1);
+    const generation = diagnosis.events.findLast(row => row.event === 'host-generation');
+    const current = diagnosis.events.filter(row => row.at >= start);
+    const save = current.findLast(row => row.event === 'tt-save-queue');
+    const memory = current.at(-1);
+    assert.equal(generation.event, 'host-generation');
+    assert.equal(generation.type, 'normal');
+    assert.equal(save.phase, 'idle');
+    assert.equal(save.startedAt, start + 200);
+    assert.equal(save.finishedAt, start + 600);
+    assert.equal(save.runMs, 400);
+    assert.ok(current.find(row => row.operation === 'generation-ended-signal').at
+        < current.find(row => row.operation === 'generation-idle').at);
+    assert.equal(diagnosis.ttRequestTiming.status, 'observed');
+    assert.deepEqual(diagnosis.ttRequestTiming.requests.map(row => row.id), [1, 3]);
+    assert.equal(diagnosis.ttRequestTiming.requests[0].finishedAt, start + 200);
+    assert.equal(memory.event, 'knots-step');
+    assert.equal(memory.operation, 'auto-cse-deferral');
+    assert.doesNotMatch(JSON.stringify(diagnosis), /fixture private/);
+
+    globalThis.__TAURITAVERN__.api.dev.llmApiLogs.index = () => new Promise(() => {});
+    const withoutIndex = ctx.readDiagnostics(1);
+    t.mock.timers.tick(1000);
+    const partial = await withoutIndex;
+    assert.equal(partial.ttRequestTiming.status, 'timed-out');
+    assert.ok(partial.events.some(row => row.event === 'tt-save-queue' && row.runMs === 400));
 });
 
 async function prepareJob(options) {
