@@ -326,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.1-tt.10</strong> TT 单聊的原生重写会把首稿、修改意见和 Studio 附加提示附在本轮玩家消息后，保留预设条目、消息角色顺序和末尾预填充。开启自动重写时，千千结已暂缓的较早楼层人物分析可在 Studio 收到首个正文片段后接续。</p>
                 <p><strong>5.2.1-tt.9</strong> 在官方 TT 上，「复制状态诊断」会一并带出生成阶段、模型请求耗时、保存队列忙闲和千千结活动。开启自动重写时，普通回复从开始生成起会请配套新版千千结暂缓新的自动人物分析，成稿保存后接续。</p>
-                <p><strong>5.2.1-tt.7</strong> 状态诊断会列出补存前变动的字段及其发生环节。已确认属于本轮首稿的词汇映射差异记录，能随成稿写入一并清理。正文、记忆和其他保存数据有新改动时会补存。</p>
               </div>
             </details>
           </section>
