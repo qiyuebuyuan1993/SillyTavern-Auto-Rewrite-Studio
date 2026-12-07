@@ -26,7 +26,13 @@ const stubs = new Map([
     ['/extensions.js', `export const getContext = () => ${host};`],
     ['/preset-manager.js', 'export const getPresetManager = () => null;'],
     ['/openai.js', `export const CHAT_MESSAGE_ID = Symbol('fixture-message-id');
-        export const promptManager = { getPromptCollection: type => ${host}.getPromptCollection(type) };
+        export const promptManager = {
+            activeCharacter: { id: 100001 },
+            getPromptCollection: type => ${host}.getPromptCollection(type),
+            getPromptOrderForCharacter: () => ${host}.presetOrder ?? [],
+            getPromptById: id => ${host}.presetPrompts?.get(id),
+            shouldTrigger: (prompt, type) => !prompt.injection_trigger || prompt.injection_trigger.includes(type),
+        };
         export const settingsToUpdate = {}, model_list = [], proxies = []; export const getChatCompletionModel = () => '';`],
     ['/PromptManager.js', `export class Prompt { constructor(fields) { Object.assign(this, fields); } }
         export const INJECTION_POSITION = { ATTACH_EXISTING: 2 };`],
@@ -60,11 +66,13 @@ const { prepareInplace, commitInplace, waitForPendingTtSave } = await import('..
 const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
 const { CHAT_MESSAGE_ID, promptManager } = await import('./fixture-host/openai.js');
+const { buildTtRewriteTask, createEntryFromTemplate, inspectTtSkipCotInstruction } = await import('../src/rewriter-prompt.js');
+const { compareTtRequestStructure, readTtRequestStructure } = await import('../src/studio-diagnostics.js');
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
 const veridisDiffs = '__blai_diff_branch_meta';
 const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
     'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'STREAM_TOKEN_RECEIVED',
-    'GENERATE_AFTER_DATA', 'CHAT_COMPLETION_PROMPT_READY'].map(name => [name, name]));
+    'GENERATE_AFTER_DATA', 'CHAT_COMPLETION_PROMPT_READY', 'CHAT_COMPLETION_SETTINGS_READY'].map(name => [name, name]));
 
 function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
     const listeners = new Map();
@@ -176,6 +184,12 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     const originalCollection = promptManager.getPromptCollection;
     const preset = Object.freeze(['main', 'chatHistory', 'prefill']);
     ctx.getPromptCollection = () => ({ rows: [...preset], has: id => preset.includes(id), add(prompt) { this.rows.push(prompt); } });
+    ctx.presetOrder = preset.map(identifier => ({ identifier, enabled: true }));
+    ctx.presetPrompts = new Map(preset.map(identifier => [identifier, {
+        role: identifier === 'prefill' ? 'assistant' : 'system', content: '私密预设正文',
+    }]));
+    const prefill = '原有预填';
+    const skipCot = createEntryFromTemplate('skip_cot');
     const result = Promise.withResolvers();
     const saved = Promise.withResolvers();
     const firstReply = { is_user: false, mes: '本轮初稿', swipe_id: 0, swipes: ['本轮初稿'], swipe_info: [{ extra: {} }], extra: {} };
@@ -195,10 +209,14 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
             assert.deepEqual([task.injection_position, task.attach_role, task.attach_index], [2, 'user', -1]);
             assert.match(task.content, /输入原话[\s\S]*本轮初稿[\s\S]*额外提示/);
             assert.equal(projected.at(-1).mes, '输入原话');
-            const prompt = [{ role: 'user', content: `${projected.at(-1).mes}\n\n${task.content}` }, { role: 'assistant', content: '原有预填' }];
+            const prompt = [{ role: 'user', content: `${projected.at(-1).mes}\n\n${task.content}` }, { role: 'assistant', content: prefill }];
             await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY, { chat: prompt });
             assert.deepEqual(prompt.map(row => row.role), ['user', 'assistant']);
             await ctx.eventSource.emit(eventTypes.GENERATE_AFTER_DATA, { prompt }, false);
+            const request = { type: 'swipe', messages: prompt };
+            const beforeDiagnostics = structuredClone(request);
+            await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
+            assert.deepEqual(request, beforeDiagnostics, 'diagnostics must leave the outgoing request intact');
 
             const bridge = globalThis[runtime];
             const held = () => bridge.defersAutomaticCharacterAnalysis(ctx.chat);
@@ -224,7 +242,7 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     } };
     ctx.extensionSettings.rewrite_writer.rewriterPrompt = {
         enabled: true, stripTrailingPrefill: true,
-        entries: [{ enabled: true, position: 'after_all', role: 'system', scope: 'both', content: '额外提示' }],
+        entries: [skipCot, { enabled: true, position: 'after_all', role: 'system', scope: 'both', content: '额外提示' }],
     };
     const idle = Promise.withResolvers();
     ctx.waitForGenerationIdle = () => idle.promise;
@@ -232,6 +250,10 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     t.after(disable);
     ctx.chat.push({ is_user: true, mes: '输入原话' });
     await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_SETTINGS_READY, { type: 'quiet', messages: [] });
+    await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_SETTINGS_READY, {
+        type: 'normal', messages: [{ role: 'user', content: '输入原话' }, { role: 'assistant', content: prefill }],
+    });
     const bridge = globalThis[runtime];
     bridge.recordKnotsTiming(ctx.chat, { operation: 'cse-prepare', phase: 'finished', floor: 1 });
     bridge.recordKnotsTiming(ctx.chat, { operation: 'auto-cse-deferral', phase: 'deferred', floor: 1 });
@@ -245,6 +267,51 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     assert.deepEqual(preset, ['main', 'chatHistory', 'prefill']);
     assert.deepEqual(ctx.extensionPrompts, {});
     assert.equal(ctx.chat[2].mes, '输入原话');
+    const diagnostic = await ctx.readDiagnostics();
+    const ended = diagnostic.events.findLast(event => event.event === 'rewrite-ended');
+    assert.deepEqual([ended.floor, ended.sourcePage, ended.result], [3, 1, 'saved']);
+    assert.deepEqual(ended.requestStructure, {
+        reference: 'same-turn-draft', presetEntries: 'unchanged', messageRoleOrder: 'unchanged',
+        trailingPrefill: 'unchanged', skipCotInstruction: 'included',
+    });
+    assert.doesNotMatch(JSON.stringify(diagnostic), /私密预设正文|输入原话|本轮初稿|原有预填|额外提示|请直接忽略/);
+});
+
+test('TT request structure detects changed entries, roles, and prefill independently', () => {
+    const { ctx } = makeHost();
+    ctx.presetOrder = [{ identifier: 'main', enabled: true }];
+    ctx.presetPrompts = new Map([['main', { role: 'system' }]]);
+    const request = { type: 'normal', assistant_prefill: 'Separate prefill', messages: [
+        { role: 'system', content: 'Preset' }, { role: 'user', content: 'Draft request' }, { role: 'assistant', content: 'Tail' },
+    ] };
+    const draft = readTtRequestStructure(request, promptManager);
+    const shape = overrides => readTtRequestStructure({ ...request, ...overrides }, promptManager);
+    assert.equal(compareTtRequestStructure(draft, shape({ assistant_prefill: 'Different prefill' })).trailingPrefill, 'changed');
+    const reordered = [request.messages[1], request.messages[0], request.messages[2]];
+    assert.deepEqual(compareTtRequestStructure(draft, shape({ messages: reordered })), {
+        reference: 'same-turn-draft', presetEntries: 'unchanged', messageRoleOrder: 'changed', trailingPrefill: 'unchanged',
+    });
+    ctx.presetOrder[0].enabled = false;
+    assert.deepEqual(compareTtRequestStructure(draft, shape({ type: 'swipe' })), {
+        reference: 'same-turn-draft', presetEntries: 'changed', messageRoleOrder: 'unchanged', trailingPrefill: 'unchanged',
+    });
+    assert.deepEqual(compareTtRequestStructure(null, shape({})), {
+        reference: 'unavailable', presetEntries: 'unverified', messageRoleOrder: 'unverified', trailingPrefill: 'unverified',
+    });
+});
+
+test('TT diagnostics check the configured skip instruction inside the outgoing edit task', () => {
+    const entry = createEntryFromTemplate('skip_cot_keep_mvu');
+    const build = entries => buildTtRewriteTask({ extraPromptPlan: { entries } }, {
+        draft: 'Draft', feedback: entry.content, substitute: text => text,
+    });
+    const task = build([entry]);
+    const parts = [{ type: 'text', text: entry.content }, { type: 'text', text: task.text }];
+    assert.equal(inspectTtSkipCotInstruction([{ role: 'user', content: parts }], task), 'included');
+    parts[1].text = task.text.slice(0, task.extraOffset) + '\n\n【Studio 编辑任务结束】';
+    assert.equal(inspectTtSkipCotInstruction([{ role: 'user', content: parts }], task), 'missing');
+    assert.equal(inspectTtSkipCotInstruction([], build([])), 'not-configured');
+    assert.equal(inspectTtSkipCotInstruction([], build([{ name: '自定义', content: '自定义文本' }])), 'unverified');
 });
 
 test('copies the stock TT queue, API timings and Knots stages together', async t => {

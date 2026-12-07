@@ -277,16 +277,50 @@ ${text}
 export const TT_REWRITE_TASK_END = '【Studio 编辑任务结束】';
 
 export function buildTtRewriteTask(job, { draft, feedback, substitute }) {
-    const extra = (job.extraPromptPlan?.entries ?? [])
-        .map(entry => String(substitute(entry.content) ?? '').trim()).filter(Boolean);
-    return [
+    const entries = job.extraPromptPlan?.entries ?? [];
+    const skipCotTexts = [];
+    const extra = entries.map(entry => {
+        const text = String(substitute(entry.content) ?? '').trim();
+        if (entry.id === 'rw-inj-default-skip-cot' || REWRITER_PROMPT_TEMPLATES.some(template =>
+            (template.key === 'skip_cot' || template.key === 'skip_cot_keep_mvu')
+            && (entry.name === template.name || entry.content === template.content))) {
+            skipCotTexts.push(text);
+        }
+        return text;
+    });
+    const prefix = [
         '【Studio 编辑任务】\n请修改本轮助手初稿，按照下面的意见交付修改后的回复。',
         job.turnUserInput && formatTurnUserInput(job.turnUserInput),
         draft && `【助手初稿】\n${draft}\n【助手初稿结束】`,
         `【本轮修改意见】\n${feedback}\n【本轮修改意见结束】`,
-        ...extra,
-        TT_REWRITE_TASK_END,
     ].filter(Boolean).join('\n\n');
+    return {
+        text: [prefix, ...extra.filter(Boolean), TT_REWRITE_TASK_END].join('\n\n'),
+        extraOffset: prefix.length,
+        hasExtraPrompts: entries.length > 0,
+        skipCotTexts,
+    };
+}
+
+export function inspectTtSkipCotInstruction(messages, task) {
+    if (!task) return 'unverified';
+    if (!task.skipCotTexts.length) return task.hasExtraPrompts ? 'unverified' : 'not-configured';
+    const prefix = task.text.slice(0, task.extraOffset);
+    const included = messages.some(message => {
+        if (message?.role !== 'user') return false;
+        const parts = Array.isArray(message.content) ? message.content.map(part => part?.text) : [message.content];
+        return parts.some(text => {
+            if (typeof text !== 'string') return false;
+            const taskStart = text.lastIndexOf(prefix);
+            if (taskStart < 0) return false;
+            const extraStart = taskStart + prefix.length;
+            const end = text.indexOf(TT_REWRITE_TASK_END, extraStart);
+            if (end < 0) return false;
+            const extra = text.slice(extraStart, end);
+            return task.skipCotTexts.some(instruction => instruction && extra.includes(instruction));
+        });
+    });
+    return included ? 'included' : 'missing';
 }
 
 export function isTtRewriteAnchor(chat, index, messageId, ignoreSymbol) {

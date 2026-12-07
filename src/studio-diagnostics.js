@@ -137,6 +137,51 @@ export function describeStudioConfig(settings) {
     };
 }
 
+function readTtPresetEntries(manager, type) {
+    if (!manager?.activeCharacter || typeof manager.getPromptOrderForCharacter !== 'function'
+        || typeof manager.getPromptById !== 'function' || typeof manager.shouldTrigger !== 'function') return null;
+    return manager.getPromptOrderForCharacter(manager.activeCharacter).map(({ identifier, enabled }) => {
+        const prompt = manager.getPromptById(identifier);
+        return JSON.stringify([identifier, Boolean(enabled), Boolean(prompt),
+            Boolean(prompt && enabled && manager.shouldTrigger(prompt, type)),
+            prompt?.role, prompt?.position, prompt?.injection_position, prompt?.injection_depth,
+            prompt?.injection_order, prompt?.attach_role, prompt?.attach_index, prompt?.attach_side]);
+    });
+}
+
+function readTtTrailingPrefill(data) {
+    const tail = data.messages.at(-1);
+    const parameter = data.assistant_prefill ?? '';
+    if (tail?.role !== 'assistant') return [parameter, false];
+    const content = tail.content;
+    if (!Array.isArray(content)) return [parameter, true, tail.reasoning_content ?? '', content ?? ''];
+    if (content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return null;
+    return [parameter, true, tail.reasoning_content ?? '', ...content.map(part => part.text)];
+}
+
+// Only the comparison is exported in diagnostics. The draft prefill is held in memory for this turn.
+export function readTtRequestStructure(data, manager) {
+    return {
+        presetEntries: readTtPresetEntries(manager, data.type),
+        messageRoleOrder: data.messages.map(message => message?.role),
+        trailingPrefill: readTtTrailingPrefill(data),
+    };
+}
+
+export function compareTtRequestStructure(draft, rewrite) {
+    const compare = (before, after) => {
+        if (!before || !after) return 'unverified';
+        return before.length === after.length && before.every((value, index) => value === after[index])
+            ? 'unchanged' : 'changed';
+    };
+    return {
+        reference: draft ? 'same-turn-draft' : 'unavailable',
+        presetEntries: compare(draft?.presetEntries, rewrite?.presetEntries),
+        messageRoleOrder: compare(draft?.messageRoleOrder, rewrite?.messageRoleOrder),
+        trailingPrefill: compare(draft?.trailingPrefill, rewrite?.trailingPrefill),
+    };
+}
+
 export function describeSavedFieldChanges(before, after) {
     if (before === after) return [];
     const fields = [];

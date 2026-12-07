@@ -43,6 +43,7 @@ import {
     applyTailRewriterPrompts,
     buildRewriterPromptPlan,
     clearRewriterExtraPrompts,
+    inspectTtSkipCotInstruction,
     isTtRewriteAnchor,
     normalizeRewriterPromptSettings,
     TT_REWRITE_TASK_END,
@@ -50,8 +51,10 @@ import {
 import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
+    compareTtRequestStructure,
     createStudioDiagnostics,
     createTtSaveQueueObserver,
+    readTtRequestStructure,
     readTtRequestTimings,
     readTimingFields,
     TT_QUEUE_SAMPLE_MS,
@@ -1066,7 +1069,7 @@ function captureTtRewritePrompt(chat, _contextSize, abort, type) {
         const collection = original.call(this, requestType);
         if (owned && hasAnchor() && collection.has('chatHistory')) {
             collection.add(new promptManagerTypes.Prompt({
-                identifier: `studio-${job.id}`, role: 'user', content: job.ttRewriteTask,
+                identifier: `studio-${job.id}`, role: 'user', content: job.ttRewriteTask.text,
                 injection_position: promptManagerTypes.INJECTION_POSITION.ATTACH_EXISTING,
                 attach_role: 'user', attach_index: -1, attach_side: 'end',
             }));
@@ -1075,6 +1078,31 @@ function captureTtRewritePrompt(chat, _contextSize, abort, type) {
     }
     manager.getPromptCollection = getPromptCollection;
     job.restoreTtPromptCollection = restore;
+}
+
+function observeTtRequestStructure(data) {
+    if (!Array.isArray(data?.messages)) return;
+    const job = running;
+    const manager = chatCompletion.promptManager;
+    try {
+        if (!job) {
+            const ctx = getContext();
+            if (cycle?.eligible && !cycle.attempted && !cycle.draftRequestStructure && ctx.extensionSettings?.[KEY]?.auto
+                && data.type === describeStudioGeneration(cycle.type) && cycle.key === chatKey(ctx)) {
+                cycle.draftRequestStructure = readTtRequestStructure(data, manager);
+            }
+            return;
+        }
+        if (!job.ttRequestReady || job.generationFinished || job.requestStructure
+            || data.type !== job.rewriteRequestType || !sameJob(job)) return;
+        job.requestStructure = {
+            ...compareTtRequestStructure(job.draftRequestStructure, readTtRequestStructure(data, manager)),
+            skipCotInstruction: inspectTtSkipCotInstruction(data.messages, job.ttRewriteTask),
+        };
+        job.draftRequestStructure = null;
+    } catch {
+        // This observer must never interrupt the request.
+    }
 }
 
 async function waitForKnotsWriteWindow(job, ownsTarget, prefix = '', write = null) {
@@ -1213,6 +1241,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     const turnUser = ctx.chat[turnUserIndex];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
     const draftCleanupRequested = Boolean(cfg.removeDraftAfterAutoRewrite && automatic);
+    const sourceCycle = automatic && cycle && cycle.id === attempt.cycleId ? cycle : null;
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key,
@@ -1237,6 +1266,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         feedbackSummary: feedback,
         turnUserIndex,
         turnUserInput: !isDual && !turnUser?.extra?.[TEMP] && turnUser?.mes?.trim() ? turnUser.mes : '',
+        draftRequestStructure: attempt.removableDraft ? sourceCycle?.draftRequestStructure : null,
         extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
         extraInjectionKeys: [],
         extraPromptArmed: false,
@@ -1256,6 +1286,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             rewriteStartedAt: now,
         },
     };
+    if (sourceCycle) sourceCycle.draftRequestStructure = null;
     running = job;
     notifyRewriteActivity();
     diagnostics.record('rewrite-started', { floor: job.index, sourcePage: attempt.swipeId + 1, automatic,
@@ -1604,9 +1635,15 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (!job.cancelled) console.error('[Auto Rewrite]', error);
     } finally {
         if (chatKey() === job.key) {
+            const requestStructure = job.preserveTtPreset && (job.requestStructure ?? {
+                ...compareTtRequestStructure(job.draftRequestStructure, null),
+                skipCotInstruction: 'unverified',
+            });
             diagnostics.record('rewrite-ended', { floor: job.index,
                 result: job.completed ? 'saved' : job.cancelled ? 'cancelled' : 'incomplete',
-                stopped: Boolean(job.stopRequested), cleanup: job.draftCleanupResult ?? null });
+                stopped: Boolean(job.stopRequested), cleanup: job.draftCleanupResult ?? null,
+                ...(requestStructure && { sourcePage: job.attempt.swipeId + 1, requestStructure }),
+            });
         }
         job.criticAbort?.abort();
         clearInplacePrompts(job);
@@ -1710,6 +1747,7 @@ export function enable() {
                 operation: 'generation-after-commands', generationType: describeStudioGeneration(type),
             });
         });
+        subscribe(events.CHAT_COMPLETION_SETTINGS_READY, observeTtRequestStructure);
     }
     if (tookOverLegacy) {
         setTimeout(() => {
@@ -1855,6 +1893,7 @@ export function enable() {
                     running.nativeStarted = true;
                     running.rewriteRequestType = type;
                     running.validateTtRewritePrompt = false;
+                    running.ttRequestReady = false;
                     updateInplacePrompts(running, type);
                     const curCtx = getContext();
                     applyRewriterExtensionPrompts(curCtx, running, type, {
@@ -1975,7 +2014,10 @@ export function enable() {
         const delivered = Array.isArray(data?.prompt) && data.prompt.some(message => message.role === 'user'
             && (Array.isArray(message.content) ? message.content.some(part => part?.text?.includes(TT_REWRITE_TASK_END))
                 : message.content?.includes(TT_REWRITE_TASK_END)));
-        if (delivered) return;
+        if (delivered) {
+            job.ttRequestReady = true;
+            return;
+        }
         job.ttRewriteError = 'TT 请求未能容纳本轮重写任务，已保留原稿';
         core.stopGeneration();
     });
