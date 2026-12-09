@@ -1,10 +1,9 @@
 import { getContext } from '../../../../extensions.js';
 
-export const CURRENT_VERSION = '5.2.1-tt.12';
-const REPO_SLUG = 'qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio';
-export const REPO_URL = `https://github.com/${REPO_SLUG}`;
-const GITHUB_API_MANIFEST_URL = `https://api.github.com/repos/${REPO_SLUG}/contents/manifest.json?ref=main`;
-const REMOTE_MANIFEST_URL = `https://raw.githubusercontent.com/${REPO_SLUG}/main/manifest.json`;
+export const CURRENT_VERSION = '5.2.1';
+export const REPO_URL = 'https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio';
+const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio/contents/manifest.json';
+const REMOTE_MANIFEST_URL = 'https://raw.githubusercontent.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio/main/manifest.json';
 
 export function compareSemver(a, b) {
     const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);

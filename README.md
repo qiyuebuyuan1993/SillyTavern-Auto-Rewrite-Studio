@@ -43,15 +43,13 @@
 
 ### 方式一：酒馆内通过 GitHub 一键安装（推荐）
 1. 打开 SillyTavern → **扩展（Extensions）** → **安装扩展（Install Extension）**。
-2. 粘贴 TT 联用维护仓库的根地址。安装器有分支选项时选 `main`。
+2. 粘贴本仓库地址：
 
 ```text
-https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio
+https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio
 ```
 
 3. 安装完成后刷新页面，点击顶部设置栏的羽毛笔图标或输入 `/rewrite` 即可打开独立工作台。
-
-[Studio 上游源码](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio)
 
 ### 方式二：手动下载安装
 将仓库内所有文件放到 SillyTavern 第三方扩展目录（如 `SillyTavern/data/default-user/extensions/SillyTavern-Auto-Rewrite-Studio`），刷新浏览器即可。

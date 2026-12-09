@@ -473,7 +473,7 @@ test('combineCrossPassResults catches position bias when judge always praises ri
 
 console.log('\n8) Mobile Responsive & Version Sync Guard Tests');
 test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS contracts hold', () => {
-    assert.equal(REPO_URL, 'https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio');
+    assert.equal(REPO_URL, 'https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio');
     assert.equal(compareSemver('5.2.1-tt.4', '5.2.1-tt.3'), 1);
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
     const updaterSrc = fs.readFileSync(path.join(rootDir, 'src/updater.js'), 'utf8');
