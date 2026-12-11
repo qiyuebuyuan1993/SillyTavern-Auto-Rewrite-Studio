@@ -1,6 +1,6 @@
 import { getContext } from '../../../../extensions.js';
 
-export const CURRENT_VERSION = '5.2.2';
+export const CURRENT_VERSION = '5.2.3';
 export const REPO_URL = 'https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio';
 const GITHUB_API_MANIFEST_URL = 'https://api.github.com/repos/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio/contents/manifest.json';
 const REMOTE_MANIFEST_URL = 'https://raw.githubusercontent.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio/main/manifest.json';

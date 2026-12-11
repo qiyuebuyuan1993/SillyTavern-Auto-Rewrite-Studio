@@ -1206,11 +1206,13 @@ test('P0-1 & P1-10: confirmCritique cancellation, orb pointercancel, IME Escape,
     assert.ok(wbJs.includes('cancelActiveDialog,'));
     assert.ok(idxJs.includes('ui?.cancelActiveDialog?.()'));
 
-    // P1-10: pointercancel does not call openWorkbench; IME composing guarded; <pre> skips child HTML & status widgets
+    // P1-10: pointercancel does not call openWorkbench; IME composing guarded; <pre> allows ST inline <q>/<br>/<span> while skipping rich HTML widgets & status HUDs
     assert.ok(wbJs.includes("orb.addEventListener('pointercancel', cancelDrag)"));
     assert.ok(wbJs.includes('if (e.isComposing || e.keyCode === 229) return;'));
-    assert.ok(wbJs.includes('pre.children.length > 0'));
-    assert.ok(wbJs.includes('pre.closest(STATUS_CONTAINER_SEL)'));
+    assert.ok(!wbJs.includes('pre.children.length > 0'), '<pre> beautifier must not reject inline <q>/<span>/<br> children');
+    assert.ok(wbJs.includes('RICH_PRE_CHILD_SEL'));
+    assert.ok(wbJs.includes('function extractPrePlanText(pre)'));
+    assert.ok(wbJs.includes('mesText.contains(statusHost)'));
     assert.ok(!wbJs.includes('scrollIntoView('));
 
     // P1-7 UI: analyzer temperature does not coerce 0 to 0.4

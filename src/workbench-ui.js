@@ -3895,11 +3895,29 @@ export function createWorkbenchUI({
         return wrap;
     }
 
+    function extractPrePlanText(pre) {
+        if (!pre) return '';
+        if (!pre.querySelector('br, p')) return pre.textContent || '';
+        const walk = node => {
+            if (!node) return '';
+            if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+            if (node.nodeType !== Node.ELEMENT_NODE) return '';
+            const tag = node.tagName;
+            if (tag === 'BR') return '\n';
+            let inner = '';
+            for (const child of node.childNodes) inner += walk(child);
+            return tag === 'P' ? `${inner}\n` : inner;
+        };
+        return walk(pre);
+    }
+
     function decorateRewritePlanCards() {
         if (disposed || getSettings().ui?.beautifyPrePlan === false) return;
         const chat = document.getElementById('chat');
         if (!chat) return;
         const isGenerating = document.body?.dataset?.generating === 'true';
+        const RICH_PRE_CHILD_SEL = 'code, div, table, form, input, button, select, textarea, iframe, style, script, svg, canvas, img, video, audio, details, summary, nav, section, article, aside';
+        const STATUS_CONTAINER_SEL = '[class*="status"], [id*="status"], [class*="hud"], [class*="mvu"], [class*="bbs"], [data-mvu], [data-bbs]';
 
         const messages = chat.querySelectorAll(':scope > .mes');
         for (const mes of messages) {
@@ -3908,14 +3926,15 @@ export function createWorkbenchUI({
             const mesText = mes.querySelector('.mes_text');
             if (!mesText) continue;
 
-            // 1) Convert bare plain-text <pre> blocks (excluding code blocks, rich HTML blocks, and status/HUD widgets)
-            const STATUS_CONTAINER_SEL = '[class*="status"], [id*="status"], [class*="hud"], [class*="panel"], [class*="mvu"], [class*="bbs"], [data-mvu], [data-bbs]';
+            // 1) Convert bare/inline-formatted <pre> blocks (allowing ST <q>/<br>/<span>/<strong>/<em>,
+            //    while excluding Markdown <pre><code> blocks, rich HTML widgets, and in-message status HUDs)
             const pres = [...mesText.querySelectorAll('pre')];
             for (const pre of pres) {
                 if (pre.closest('[data-arw-plan]')) continue;
-                if (pre.querySelector('code') || pre.children.length > 0) continue;
-                if (pre.closest(STATUS_CONTAINER_SEL)) continue;
-                const rawText = pre.textContent || '';
+                if (pre.querySelector(RICH_PRE_CHILD_SEL)) continue;
+                const statusHost = pre.closest(STATUS_CONTAINER_SEL);
+                if (statusHost && mesText.contains(statusHost) && statusHost !== mesText) continue;
+                const rawText = extractPrePlanText(pre);
                 if (rawText.trim().length < 24) continue;
                 const card = buildNativeRewritePlanCard(rawText);
                 pre.replaceWith(card);
