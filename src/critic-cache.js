@@ -65,13 +65,13 @@ function writeAll(map, customStorage) {
     try {
         store.setItem(STORAGE_KEY, JSON.stringify(pruned));
     } catch {
-        // Quota exceeded fallback: keep only the 6 newest critiques
+        // Quota exceeded fallback: persist only the 6 newest critiques without shrinking memoryCache if storage fails
         const compact = pruneMap(pruned, 6);
-        if (!customStorage) memoryCache = compact;
         try {
             store.setItem(STORAGE_KEY, JSON.stringify(compact));
+            if (!customStorage) memoryCache = compact;
         } catch {
-            // Keep in-memory cache even if storage is unavailable
+            // Keep full pruned in-memory cache even if storage is unavailable
         }
     }
 }

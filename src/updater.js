@@ -1,6 +1,6 @@
 import { getContext } from '../../../../extensions.js';
 
-export const CURRENT_VERSION = '5.2.1-tt.12';
+export const CURRENT_VERSION = '5.2.3-tt.1';
 const REPO_SLUG = 'qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 const GITHUB_API_MANIFEST_URL = `https://api.github.com/repos/${REPO_SLUG}/contents/manifest.json?ref=main`;
@@ -95,16 +95,24 @@ async function checkStGitVersion(timeoutMs) {
     }
 }
 
-async function fetchRemoteManifestVersion(timeoutMs) {
+async function fetchWithTimeout(url, options, timeoutMs) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-        const apiResp = await fetch(GITHUB_API_MANIFEST_URL, {
+        return await fetch(url, { ...options, signal: ctrl.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function fetchRemoteManifestVersion(timeoutMs) {
+    const perReqMs = Math.max(2500, Math.floor(timeoutMs / 2));
+    try {
+        const apiResp = await fetchWithTimeout(GITHUB_API_MANIFEST_URL, {
             method: 'GET',
             headers: { Accept: 'application/vnd.github.raw+json' },
             cache: 'no-store',
-            signal: ctrl.signal,
-        }).catch(() => null);
+        }, perReqMs).catch(() => null);
 
         if (apiResp && apiResp.ok) {
             const manifest = await apiResp.json().catch(() => null);
@@ -112,11 +120,10 @@ async function fetchRemoteManifestVersion(timeoutMs) {
             if (ver) return { ok: true, remoteVersion: ver, error: '' };
         }
 
-        const rawResp = await fetch(`${REMOTE_MANIFEST_URL}?t=${Date.now()}`, {
+        const rawResp = await fetchWithTimeout(`${REMOTE_MANIFEST_URL}?t=${Date.now()}`, {
             method: 'GET',
             cache: 'no-store',
-            signal: ctrl.signal,
-        });
+        }, perReqMs);
         if (!rawResp.ok) {
             return { ok: false, remoteVersion: '', error: `HTTP ${rawResp.status}` };
         }
@@ -129,8 +136,6 @@ async function fetchRemoteManifestVersion(timeoutMs) {
             remoteVersion: '',
             error: err?.name === 'AbortError' ? '连接 GitHub 超时' : String(err?.message || err),
         };
-    } finally {
-        clearTimeout(timer);
     }
 }
 
@@ -169,18 +174,26 @@ export async function checkRemoteUpdate({ timeoutMs = 8000, includeGitCheck = tr
     };
 }
 
-async function tryStUpdateEndpoint(headers, extensionName, isGlobal) {
-    const resp = await fetch('/api/extensions/update', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ extensionName, global: isGlobal }),
-    });
-    if (!resp.ok) {
-        const text = await resp.text().catch(() => '');
-        return { ok: false, status: resp.status, text: text || resp.statusText };
+async function tryStUpdateEndpoint(headers, extensionName, isGlobal, timeoutMs = 30000) {
+    try {
+        const resp = await fetchWithTimeout('/api/extensions/update', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ extensionName, global: isGlobal }),
+        }, timeoutMs);
+        if (!resp.ok) {
+            const text = await resp.text().catch(() => '');
+            return { ok: false, status: resp.status, text: text || resp.statusText };
+        }
+        const data = await resp.json().catch(() => ({}));
+        return { ok: true, data };
+    } catch (err) {
+        return {
+            ok: false,
+            status: 0,
+            text: err?.name === 'AbortError' ? '拉取更新超时，请检查酒馆后端网络或重试' : String(err?.message || err),
+        };
     }
-    const data = await resp.json().catch(() => ({}));
-    return { ok: true, data };
 }
 
 /**

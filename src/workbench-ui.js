@@ -326,8 +326,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.1</strong> 合入上游审校取消、防丢稿、故事神谕联动与重写规划显示修复；保留 TT 同楼保存、千千结让行和词汇映射预览交接。</p>
                 <p><strong>5.2.1-tt.12</strong> TT 原生重写的消息角色顺序发生变化时，「状态诊断」会标出首个不同的位置、首稿与重写在该位置的角色，以及两次请求各自的消息数。新增字段只记录结构。</p>
-                <p><strong>5.2.1-tt.11</strong> TT 单聊原生重写的「状态诊断」新增本轮结构核对。它对照首稿和重写的预设条目、消息角色顺序及末尾预填，并检查「跳过思维链」指令是否进入重写请求。诊断只输出核对结果。</p>
               </div>
             </details>
           </section>
@@ -1046,6 +1046,7 @@ export function createWorkbenchUI({
     let diagnosticText = '';
     let disposed = false;
     let pressedOnOverlay = false;
+    let activeDialogCancel = null;
 
     let topbarTimer = null;
     let menuTimer = null;
@@ -1242,16 +1243,37 @@ export function createWorkbenchUI({
         }
     }
 
+    function cancelActiveDialog() {
+        const cancel = activeDialogCancel;
+        activeDialogCancel = null;
+        if (cancel) {
+            try { cancel(); } catch {}
+        } else {
+            closeDialog();
+        }
+    }
+
     function closeDialog() {
+        const cancel = activeDialogCancel;
+        activeDialogCancel = null;
         const host = q('rw_dialog_host');
         if (host) host.innerHTML = '';
         syncVisualViewportVars();
+        if (cancel) {
+            try { cancel(); } catch {}
+        }
     }
 
-    function openDialog(title, bodyHtml, buttons = []) {
+    function openDialog(title, bodyHtml, buttons = [], { onCancel = null } = {}) {
         ensureShadowWorkbench();
+        if (activeDialogCancel) {
+            const prevCancel = activeDialogCancel;
+            activeDialogCancel = null;
+            try { prevCancel(); } catch {}
+        }
         const host = q('rw_dialog_host');
         if (!host) return;
+        activeDialogCancel = typeof onCancel === 'function' ? onCancel : null;
         host.innerHTML = `
           <div class="rw-dialog-backdrop" id="rw_dialog_backdrop">
             <div class="rw-dialog" role="dialog" aria-modal="true">
@@ -1320,7 +1342,9 @@ export function createWorkbenchUI({
                     finish({ confirmed: true, critique: text });
                 },
             });
-            openDialog('独立审稿意见确认（阶段 1 → 阶段 2）', body, buttons);
+            openDialog('独立审稿意见确认（阶段 1 → 阶段 2）', body, buttons, {
+                onCancel: () => finish({ confirmed: false }),
+            });
         });
     }
 
@@ -2400,13 +2424,15 @@ export function createWorkbenchUI({
         const catalog = bindingCatalog();
         const pSel = q('rw_lib_preset_select');
         if (pSel) {
-            pSel.innerHTML = `<option value="">选择预设…</option>`
+            const pHtml = `<option value="">选择预设…</option>`
                 + catalog.presets.map(p => `<option value="${escapeHtml(presetKey(p))}">${escapeHtml(p.name)}</option>`).join('');
+            setSelectOptionsIfChanged(pSel, pHtml, pSel.value || '');
         }
         const cSel = q('rw_lib_char_select');
         if (cSel) {
-            cSel.innerHTML = `<option value="">选择角色卡…</option>`
+            const cHtml = `<option value="">选择角色卡…</option>`
                 + catalog.characters.map(c => `<option value="${escapeHtml(c.avatar)}">${escapeHtml(c.name)}</option>`).join('');
+            setSelectOptionsIfChanged(cSel, cHtml, cSel.value || '');
         }
 
         const pChips = q('rw_lib_preset_chips');
@@ -2593,8 +2619,14 @@ export function createWorkbenchUI({
                     openWorkbench();
                 }
             };
+            const cancelDrag = e => {
+                if (!drag || e.pointerId !== drag.pointerId) return;
+                drag = null;
+                orb.classList.remove('is-dragging');
+                try { orb.releasePointerCapture(e.pointerId); } catch {}
+            };
             orb.addEventListener('pointerup', finishDrag);
-            orb.addEventListener('pointercancel', finishDrag);
+            orb.addEventListener('pointercancel', cancelDrag);
         }
 
         // Top pill nav
@@ -2840,7 +2872,8 @@ export function createWorkbenchUI({
         });
         const bindCriticCustom = (id, key, isNum = false) => {
             on(id, 'input', e => {
-                const val = isNum ? Number(e.target.value) : e.target.value;
+                const raw = e.target.value;
+                const val = isNum ? (raw === '' ? '' : Number(raw)) : raw;
                 getSettings().critic.customApi[key] = val;
                 if (key === 'maxTokens') getSettings().critic.maxTokens = val;
                 if (key === 'timeoutSec') getSettings().critic.timeoutSec = val;
@@ -3198,7 +3231,12 @@ export function createWorkbenchUI({
         on('rw_analyzer_url', 'input', e => { getSettings().analyzer.customApi.url = e.target.value; saveSettings(); });
         on('rw_analyzer_key', 'input', e => { getSettings().analyzer.customApi.key = e.target.value; saveSettings(); });
         on('rw_analyzer_model', 'input', e => { getSettings().analyzer.customApi.model = e.target.value; saveSettings(); });
-        on('rw_analyzer_temp', 'input', e => { getSettings().analyzer.customApi.temperature = Number(e.target.value) || 0.4; saveSettings(); });
+        on('rw_analyzer_temp', 'input', e => {
+            const raw = e.target.value;
+            const num = raw === '' ? 0.4 : Number(raw);
+            getSettings().analyzer.customApi.temperature = Number.isFinite(num) ? num : 0.4;
+            saveSettings();
+        });
         on('rw_analyzer_fetch_btn', 'click', async e => {
             const btn = e.currentTarget;
             btn.disabled = true;
@@ -3672,6 +3710,7 @@ export function createWorkbenchUI({
         quickInput.addEventListener('input', () => { resizeQuick(); onQuickChange?.({ text: quickInput.value }); });
         quickInput.addEventListener('keydown', e => {
             e.stopPropagation();
+            if (e.isComposing || e.keyCode === 229) return;
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault();
                 if (!root.querySelector('[data-quick-run]').disabled) onRewrite(shown?.reply);
@@ -3724,26 +3763,29 @@ export function createWorkbenchUI({
         }
     }
 
+    const formatVersionTag = v => (/^\d/.test(String(v || '')) ? `v${v}` : String(v || ''));
+
     function renderUpdateBadge() {
         const topBtn = q('rw_update_btn');
         const pageBtn = q('rw_ui_update_btn');
         const orb = q('rw_orb');
         const hasNew = Boolean(latestRemoteVersion);
+        const verTag = formatVersionTag(latestRemoteVersion);
         if (orb) {
             orb.classList.toggle('has-update', hasNew);
             orb.title = hasNew
-                ? `发现新版本 v${latestRemoteVersion}！点击打开工作台一键更新 · 按住可拖动位置`
+                ? `发现新版本 ${verTag}！点击打开工作台一键更新 · 按住可拖动位置`
                 : '点击打开墨韵审校工作台 · 按住可自由拖动位置';
         }
         if (topBtn) {
             topBtn.classList.toggle('has-update', hasNew);
-            topBtn.textContent = hasNew ? `更新 v${latestRemoteVersion}` : `v${VERSION} ↻`;
+            topBtn.textContent = hasNew ? `更新 ${verTag}` : `v${VERSION} ↻`;
             topBtn.title = hasNew
-                ? `发现新版本 v${latestRemoteVersion}（当前 v${VERSION}），点击一键更新`
+                ? `发现新版本 ${verTag}（当前 v${VERSION}），点击一键更新`
                 : '点击检查并一键更新插件';
         }
         if (pageBtn) {
-            pageBtn.textContent = hasNew ? `立即更新至 v${latestRemoteVersion}` : '检查并一键更新';
+            pageBtn.textContent = hasNew ? `立即更新至 ${verTag}` : '检查并一键更新';
         }
     }
 
@@ -3756,7 +3798,7 @@ export function createWorkbenchUI({
         if (res.ok && res.hasUpdate) {
             latestRemoteVersion = res.remoteVersion;
             renderUpdateBadge();
-            globalThis.toastr?.info(`发现新版本 v${res.remoteVersion}（当前 v${VERSION}），可在工作台顶栏一键更新。`, '墨韵审校');
+            globalThis.toastr?.info(`发现新版本 ${formatVersionTag(res.remoteVersion)}（当前 v${VERSION}），可在工作台顶栏一键更新。`, '墨韵审校');
         }
     }
 
@@ -3764,6 +3806,7 @@ export function createWorkbenchUI({
         setUpdateButtonsState({ disabled: true, text: '正在更新…' });
         try {
             const res = await triggerStExtensionUpdate();
+            if (disposed) return;
             if (res.ok) {
                 if (res.isUpToDate) {
                     globalThis.toastr?.info(`本地扩展（${res.extensionName}）已是仓库最新提交。如界面仍是旧版，请 Ctrl+F5 强制刷新页面。`, '墨韵审校');
@@ -3806,8 +3849,10 @@ export function createWorkbenchUI({
                 ],
             );
         } finally {
-            setUpdateButtonsState({ disabled: false });
-            renderUpdateBadge();
+            if (!disposed) {
+                setUpdateButtonsState({ disabled: false });
+                renderUpdateBadge();
+            }
         }
     }
 
@@ -3817,17 +3862,21 @@ export function createWorkbenchUI({
         try {
             check = await checkRemoteUpdate({ timeoutMs: 8000, includeGitCheck: true });
         } finally {
-            setUpdateButtonsState({ disabled: false });
-            renderUpdateBadge();
+            if (!disposed) {
+                setUpdateButtonsState({ disabled: false });
+                renderUpdateBadge();
+            }
         }
+        if (disposed) return;
 
         if (!check.ok) onDiagnosticError?.('update-check-failed', new Error(check.error || '更新检查失败'));
         if (check.ok && check.hasUpdate) {
             latestRemoteVersion = check.remoteVersion;
             renderUpdateBadge();
+            const verTag = formatVersionTag(check.remoteVersion);
             openDialog(
-                `发现新版本 v${check.remoteVersion}`,
-                `<div class="rw-card-desc">当前本地版本：<b>v${escapeHtml(VERSION)}</b> → GitHub 最新版本：<b>v${escapeHtml(check.remoteVersion)}</b>。<br>是否立即调用 SillyTavern 原生更新接口一键拉取新版？</div>`,
+                `发现新版本 ${verTag}`,
+                `<div class="rw-card-desc">当前本地版本：<b>v${escapeHtml(VERSION)}</b> → GitHub 最新版本：<b>${escapeHtml(verTag)}</b>。<br>是否立即调用 SillyTavern 原生更新接口一键拉取新版？</div>`,
                 [
                     {
                         label: '立即一键更新',
@@ -4031,11 +4080,29 @@ export function createWorkbenchUI({
         return wrap;
     }
 
+    function extractPrePlanText(pre) {
+        if (!pre) return '';
+        if (!pre.querySelector('br, p')) return pre.textContent || '';
+        const walk = node => {
+            if (!node) return '';
+            if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+            if (node.nodeType !== Node.ELEMENT_NODE) return '';
+            const tag = node.tagName;
+            if (tag === 'BR') return '\n';
+            let inner = '';
+            for (const child of node.childNodes) inner += walk(child);
+            return tag === 'P' ? `${inner}\n` : inner;
+        };
+        return walk(pre);
+    }
+
     function decorateRewritePlanCards() {
         if (disposed || getSettings().ui?.beautifyPrePlan === false) return;
         const chat = document.getElementById('chat');
         if (!chat) return;
         const isGenerating = document.body?.dataset?.generating === 'true';
+        const RICH_PRE_CHILD_SEL = 'code, div, table, form, input, button, select, textarea, iframe, style, script, svg, canvas, img, video, audio, details, summary, nav, section, article, aside';
+        const STATUS_CONTAINER_SEL = '[class*="status"], [id*="status"], [class*="hud"], [class*="mvu"], [class*="bbs"], [data-mvu], [data-bbs]';
 
         const messages = chat.querySelectorAll(':scope > .mes');
         for (const mes of messages) {
@@ -4044,12 +4111,15 @@ export function createWorkbenchUI({
             const mesText = mes.querySelector('.mes_text');
             if (!mesText) continue;
 
-            // 1) Convert bare <pre> blocks (excluding Markdown <pre><code> blocks) into Editorial Ink collapsible cards
+            // 1) Convert bare/inline-formatted <pre> blocks (allowing ST <q>/<br>/<span>/<strong>/<em>,
+            //    while excluding Markdown <pre><code> blocks, rich HTML widgets, and in-message status HUDs)
             const pres = [...mesText.querySelectorAll('pre')];
             for (const pre of pres) {
                 if (pre.closest('[data-arw-plan]')) continue;
-                if (pre.querySelector('code')) continue;
-                const rawText = pre.textContent || '';
+                if (pre.querySelector(RICH_PRE_CHILD_SEL)) continue;
+                const statusHost = pre.closest(STATUS_CONTAINER_SEL);
+                if (statusHost && mesText.contains(statusHost) && statusHost !== mesText) continue;
+                const rawText = extractPrePlanText(pre);
                 if (rawText.trim().length < 24) continue;
                 const card = buildNativeRewritePlanCard(rawText);
                 pre.replaceWith(card);
@@ -4104,6 +4174,7 @@ export function createWorkbenchUI({
 
         if (!escHandler) {
             escHandler = e => {
+                if (e.isComposing || e.keyCode === 229) return;
                 if (e.key !== 'Escape') return;
                 if (q('rw_dialog_host')?.children.length) {
                     q('rw_dialog_host')?.querySelector('.rw-dialog-close')?.click();
@@ -4148,6 +4219,7 @@ export function createWorkbenchUI({
         disposed = true;
         diagnosticRead++;
         diagnosticText = '';
+        cancelActiveDialog();
         diffState.aiAbort?.abort();
         labState.abort?.abort();
         if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }
@@ -4180,6 +4252,7 @@ export function createWorkbenchUI({
         openWorkbench,
         closeWorkbench,
         confirmCritique,
+        cancelActiveDialog,
         openSettings: () => openWorkbench('overview'),
         openLibrary: () => openWorkbench('library'),
         dispose,

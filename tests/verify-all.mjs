@@ -27,7 +27,12 @@ const {
     gatherCriticContext,
     buildCriticMessages,
     buildRewriteInstructionFromCritique,
+    stripFrontendNoise,
 } = await import('../src/critic-engine.js');
+const {
+    buildCustomProxyBody,
+    readSseStream,
+} = await import('../src/aux-api.js');
 const {
     saveCritiqueCache,
     getCritiqueCache,
@@ -68,7 +73,7 @@ const {
 } = await import('../src/story-oracle-defer.js');
 const { compareSemver, REPO_URL } = await import('../src/updater.js');
 const { createModelRouting, ttAgentRequiresTransportRewrite } = await import('../model-routing.js');
-const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
+const { composedFeedback, ensureFeedbackLibrary, rebindPreset } = await import('../feedback-library.js');
 const {
     BUILTIN_FEEDBACK_PRESETS,
     DEFAULT_FEEDBACK,
@@ -76,6 +81,7 @@ const {
 } = await import('../src/builtin-prompts.js');
 const {
     parseComparisonReport,
+    parsePromptOptimization,
     resolveBlindPass,
     combineCrossPassResults,
 } = await import('../src/ai-analyzer.js');
@@ -1323,5 +1329,291 @@ await (async () => {
     console.log('  [PASS] story-oracle-defer suppresses 1st draft cleanly, allows 2nd rewrite with safe delay, and restores losslessly');
     passed++;
 })();
+
+console.log('\n19) P0/P1/P2 Regression Tests');
+
+test('P0-1 & P1-10: confirmCritique cancellation, orb pointercancel, IME Escape, <pre> guard, and zero temp', () => {
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+
+    // P0-1: activeDialogCancel lifecycle & index.js cancellation hooks
+    assert.ok(wbJs.includes('let activeDialogCancel = null;'));
+    assert.ok(wbJs.includes('function cancelActiveDialog()'));
+    assert.ok(wbJs.includes('onCancel: () => finish({ confirmed: false })'));
+    assert.ok(wbJs.includes('cancelActiveDialog,'));
+    assert.ok(idxJs.includes('ui?.cancelActiveDialog?.()'));
+
+    // P1-10: pointercancel does not call openWorkbench; IME composing guarded; <pre> allows ST inline <q>/<br>/<span> while skipping rich HTML widgets & status HUDs
+    assert.ok(wbJs.includes("orb.addEventListener('pointercancel', cancelDrag)"));
+    assert.ok(wbJs.includes('if (e.isComposing || e.keyCode === 229) return;'));
+    assert.ok(!wbJs.includes('pre.children.length > 0'), '<pre> beautifier must not reject inline <q>/<span>/<br> children');
+    assert.ok(wbJs.includes('RICH_PRE_CHILD_SEL'));
+    assert.ok(wbJs.includes('function extractPrePlanText(pre)'));
+    assert.ok(wbJs.includes('mesText.contains(statusHost)'));
+    assert.ok(!wbJs.includes('scrollIntoView('));
+
+    // P1-7 UI: analyzer temperature does not coerce 0 to 0.4
+    assert.ok(!wbJs.includes('Number(e.target.value) || 0.4'));
+});
+
+test('P0-2 & P1-2 & P1-3 & P1-4: inplace guards, quiet isolation, cleanup, and preset-routing external edit protection', () => {
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const inpJs = fs.readFileSync(path.join(rootDir, 'inplace-rewrite.js'), 'utf8');
+
+    // P0-2: immutable commitTarget snapshot & MESSAGE_EDITED/MESSAGE_SWIPED guards
+    assert.ok(idxJs.includes('commitTarget = structuredClone(liveResult)'));
+    assert.ok(idxJs.includes('expectedSwipe: job.attempt.swipeId, checkDraft: true'));
+    assert.ok(idxJs.includes('目标回复已编辑，已安全取消本次重写'));
+    assert.ok(idxJs.includes('目标楼层版本已切换，已安全取消本次重写'));
+    assert.ok(inpJs.includes('expectedSwipe = null, expectedSwipeCount = null, checkDraft = false'));
+
+    // P1-2: quiet returns without disarming extraPromptArmed & CHAT_COMPLETION_PROMPT_READY skips quiet
+    assert.ok(idxJs.includes("if (type === 'quiet') {\n                clearRewriterExtraPrompts(getContext(), running, { keepArmed: true });\n                return;\n            }"));
+    assert.ok(idxJs.includes("eventData.type === 'quiet'"));
+
+    // P1-3: clearInplacePrompts on abort/chat switch + recoverInterrupted in finally
+    assert.ok(idxJs.includes('if (installed && chatKey() !== job.key) {\n            void recoverInterrupted();\n        }'));
+
+    // P1-4: recoverInplace restores auto_rewrite_mvu before pruning swipe_info
+    assert.ok(inpJs.includes('restoreMvu({ id: mvuRec.id, source: message }, { restoreChat })'));
+
+    // P1-3 runtime: preset-routing preserves user edits and externally switched preset on release()
+    const liveSettings = {
+        preset_settings_openai: 'MainPreset',
+        temp_openai: 0.9,
+        prompts: [{ identifier: 'main', content: '原主提示词' }],
+        prompt_order: [{ character_id: 1, order: [{ identifier: 'main', enabled: true }] }],
+    };
+    const rewritePreset = {
+        temperature: 0.5,
+        prompts: [{ identifier: 'main', content: '重写提示词' }],
+        prompt_order: [{ character_id: 1, order: [{ identifier: 'main', enabled: true }] }],
+    };
+    const pr = createPresetRouting({
+        getContext: () => ({ mainApi: 'openai', chatCompletionSettings: liveSettings, saveSettingsDebounced() {} }),
+        getPresetManager: () => ({
+            getAllPresets: () => ['MainPreset', 'RewritePreset'],
+            getSelectedPresetName: () => 'MainPreset',
+            getCompletionPresetByName: n => (n === 'RewritePreset' ? rewritePreset : {}),
+        }),
+    });
+    const h1 = pr.acquire({ rewriterPreset: 'RewritePreset' });
+    assert.equal(liveSettings.temp_openai, 0.5);
+    // User tweaks temperature mid-generation -> release must preserve 0.77 while still restoring untouched prompts
+    liveSettings.temp_openai = 0.77;
+    h1.release();
+    assert.equal(liveSettings.temp_openai, 0.77);
+    assert.equal(liveSettings.prompts[0].content, '原主提示词');
+
+    // External preset switch (e.g. CONNECTION_PROFILE_LOADED) -> release must not overwrite newly loaded preset
+    const h2 = pr.acquire({ rewriterPreset: 'RewritePreset' });
+    liveSettings.preset_settings_openai = 'NewProfilePreset';
+    liveSettings.temp_openai = 0.5; // even if same temp as RewritePreset
+    liveSettings.prompts = [{ identifier: 'main', content: '新配置预设提示词' }];
+    h2.release();
+    assert.equal(liveSettings.prompts[0].content, '新配置预设提示词');
+    assert.equal(liveSettings.temp_openai, 0.5);
+});
+
+await (async () => {
+    // P1-1: Story Oracle bridge ignores quiet/unrelated events during async suppression window
+    const events = {};
+    const emitter = {
+        on(ev, fn) { (events[ev] ||= []).push(fn); },
+        makeFirst(ev, fn) { (events[ev] ||= []).unshift(fn); },
+        makeLast(ev, fn) { (events[ev] ||= []).push(fn); },
+        removeListener(ev, fn) {
+            const list = events[ev];
+            if (!list) return;
+            const i = list.indexOf(fn);
+            if (i > -1) list.splice(i, 1);
+        },
+        async emit(ev, ...args) {
+            for (const fn of (events[ev] || []).slice()) await fn(...args);
+        },
+    };
+    const soSettings = { autoDiagnoseEnabled: true, autoDiagnoseDelayMs: 600 };
+    const ctx = {
+        eventSource: emitter,
+        eventTypes: { MESSAGE_RECEIVED: 'message_received' },
+        extensionSettings: { storyOracle: soSettings },
+        groupId: null,
+        characterId: 0,
+        chat: [
+            { is_user: true, mes: 'hi' },
+            { is_user: false, mes: '初稿' },
+            { is_user: false, mes: 'quiet payload' },
+        ],
+    };
+    let diagTriggered = 0;
+    // Upstream async listener triggers an unrelated quiet event mid-dispatch
+    emitter.on('message_received', async (id, type) => {
+        if (id === 1 && type === 'normal') {
+            await emitter.emit('message_received', 2, 'quiet');
+        }
+    });
+    // Story Oracle listener runs after the async listener
+    emitter.on('message_received', (id, type) => {
+        if (type === 'quiet') return;
+        if (soSettings.autoDiagnoseEnabled) diagTriggered++;
+    });
+
+    const bridge = createStoryOracleBridge({
+        getContext: () => ctx,
+        isEnabled: () => true,
+        isSingleChat: () => true,
+        isRewritingNow: () => false,
+        getApi: () => ({ context: { getSettings: () => soSettings } }),
+    });
+    bridge.install(ctx);
+    await emitter.emit('message_received', 1, 'normal');
+    assert.equal(diagTriggered, 0, 'Mid-dispatch quiet event must NOT prematurely restore autoDiagnoseEnabled');
+    assert.equal(soSettings.autoDiagnoseEnabled, true, 'autoDiagnoseEnabled must restore after primary dispatch completes');
+    bridge.dispose(ctx);
+
+    console.log('  [PASS] P1-1: story-oracle-defer survives nested quiet events without leaking suppression');
+    passed++;
+})();
+
+test('P1-5 & P1-6: mvu-defer autoRequestEnabled check & stream-guard aborted/unflagged zombie handling', () => {
+    // P1-5: autoRequestEnabled=true must return active=false even when seeding empty draft slot
+    const fakeMvu = { isDuringExtraAnalysis: () => false };
+    const autoOnCtx = {
+        extensionSettings: { mvu_settings: { 更新方式: '额外模型解析', 额外模型解析配置: { 启用自动请求: true } } },
+        chat: [
+            { is_user: false, swipe_id: 0, variables: [{ stat_data: { hp: 50 }, schema: {} }] },
+            { is_user: true, mes: 'hi' },
+            { is_user: false, swipe_id: 0, mes: 'draft' },
+        ],
+    };
+    const prep = prepareDeferredMvuForJob(autoOnCtx, { index: 2, source: autoOnCtx.chat[2] }, { mvu: fakeMvu });
+    assert.equal(prep.seeded, true);
+    assert.equal(prep.active, false, 'Must not double-trigger MVU when autoRequestEnabled is still ON');
+
+    // P1-6: aborted-only stream classifies as finalizing and unblocks after abortedGraceMs
+    const guard = createStaleStreamGuard({ stoppedGraceMs: 400, abortedGraceMs: 600, finishedGraceMs: 3000, unflaggedGraceMs: 5000 });
+    const abortedOnly = { isStopped: false, isFinished: false, abortController: { signal: { aborted: true } } };
+    assert.equal(guard.classify(abortedOnly, { isSendPress: false, now: 1000 }), '正在完成回复收尾');
+    assert.equal(guard.classify(abortedOnly, { isSendPress: false, now: 1700 }), '');
+
+    // P1-6: unflagged leaked stream with isSendPress=false unblocks after unflaggedGraceMs
+    const unflagged = { isStopped: false, isFinished: false, abortController: { signal: { aborted: false } } };
+    assert.equal(guard.classify(unflagged, { isSendPress: false, now: 10000 }), '正在生成回复');
+    assert.equal(guard.classify(unflagged, { isSendPress: false, now: 15100 }), '');
+});
+
+await (async () => {
+    // P1-7: buildCustomProxyBody & readSseStream edge cases
+    const bodyEmpty = buildCustomProxyBody({
+        url: 'https://api.example.com',
+        key: '',
+        model: 'test-model',
+        temperature: '',
+        maxTokens: '',
+        reasoningEffort: 'high',
+    }, [{ role: 'user', content: 'hi' }], false);
+    assert.equal(bodyEmpty.temperature, 0.6);
+    assert.equal(bodyEmpty.max_tokens, 4096);
+    assert.equal(bodyEmpty.custom_include_headers, undefined, 'Empty API key must not emit empty Bearer header');
+    assert.equal(bodyEmpty.tool_choice, undefined, 'Must not emit tool_choice without tools');
+
+    const bodyZeroTemp = buildCustomProxyBody({
+        url: 'https://api.example.com',
+        key: 'sk-test',
+        model: 'test-model',
+        temperature: 0,
+        maxTokens: 0,
+    }, [{ role: 'user', content: 'hi' }], true);
+    assert.equal(bodyZeroTemp.temperature, 0, 'Explicit temperature 0 must be preserved');
+    assert.equal(bodyZeroTemp.max_tokens, 4096, 'Zero maxTokens must fall back to 4096');
+
+    // readSseStream: non-SSE JSON error body must surface actual error message
+    const enc = new TextEncoder();
+    const makeStreamResp = (text, contentType = 'text/event-stream') => ({
+        headers: { get: k => (k.toLowerCase() === 'content-type' ? contentType : null) },
+        body: {
+            getReader() {
+                let sent = false;
+                return {
+                    async read() {
+                        if (sent) return { done: true, value: undefined };
+                        sent = true;
+                        return { done: false, value: enc.encode(text) };
+                    },
+                    async cancel() {},
+                };
+            },
+        },
+        async json() { return JSON.parse(text); },
+    });
+    await assert.rejects(
+        () => readSseStream(makeStreamResp('{"error":{"message":"Quota exceeded"}}', 'text/plain')),
+        /Quota exceeded/,
+    );
+    const arrayDeltaText = await readSseStream(
+        makeStreamResp('data: {"choices":[{"delta":{"content":[{"type":"text","text":"你好"},{"type":"text","text":"世界"}]}}]}\ndata: [DONE]\n'),
+    );
+    assert.equal(arrayDeltaText, '你好世界');
+
+    console.log('  [PASS] P1-7: aux-api parameter validation & SSE JSON-error/array-delta handling');
+    passed++;
+})();
+
+test('P1-8 & P1-9: critic-engine noise/handoff, diff-engine multi-<content>/<pre>, ai-analyzer verdict/opt parsing', () => {
+    // P1-8: stripFrontendNoise preserves long narrative <div> while removing nested UI HUD <div>
+    const longProse = `<div>${'她站在雨中沉默良久，回忆起多年前那场未曾说出口的告别。'.repeat(30)}</div>`;
+    assert.ok(stripFrontendNoise(longProse).includes('回忆起多年前'), 'Long narrative <div> must not be deleted');
+    const nestedHud = `<div class="status-panel" style="display:grid;color:red;padding:12px;"><div class="row"><span>HP</span><span>100</span></div><div class="row"><span>MP</span><span>${'x'.repeat(500)}</span></div></div>真实正文。`;
+    assert.equal(stripFrontendNoise(nestedHud), '真实正文。', 'Nested frontend HUD <div> must be cleanly removed without orphan </div>');
+
+    // P1-8: buildRewriteInstructionFromCritique appends quickBlock when custom template omits placeholder
+    const customHandoff = buildRewriteInstructionFromCritique({
+        critique: '精简台词',
+        quickText: '不要描写天气',
+        handoffTemplate: '请按意见改写：{{critique}}',
+    });
+    assert.ok(customHandoff.includes('不要描写天气'), 'quickText must not be dropped when template lacks {{quickBlock}}');
+
+    // P1-9: extractProse preserves multiple <content> blocks and handles <pre>...<pre>...</pre>
+    const multiContent = '<pre>分析1\n<pre>分析2</pre>\n前导句。\n<content>第一段正文。</content>\n\n<content>第二段正文。</content>';
+    const extracted = extractProse(multiContent, { stripAnalysis: true });
+    assert.ok(!extracted.prose.includes('分析2') && !extracted.prose.includes('</pre>'));
+    assert.ok(extracted.prose.includes('前导句。') && extracted.prose.includes('第一段正文。') && extracted.prose.includes('第二段正文。'));
+
+    // P1-9: parseVerdictBlock does not invert "乙（略胜于甲）" and recognizes "版本 B"
+    const v1 = parseComparisonReport('<verdict>\nwinner: 乙（略胜于甲）\nscore_a: 6.5\nscore_b: 7.8\n</verdict>\n内容');
+    assert.equal(v1.verdict.winner, 'B');
+    const v2 = parseComparisonReport('<verdict>\nwinner: 版本 B（新版更优）\nscore_a: 6.8\nscore_b: 8.1\n</verdict>\n内容');
+    assert.equal(v2.verdict.winner, 'B');
+
+    // P1-9: combineCrossPassResults checks average score agreement on TIE + winner
+    const pTie = resolveBlindPass(parseComparisonReport('<verdict>\nwinner: TIE\nscore_a: 8.0\nscore_b: 7.0\n</verdict>\nA'), { swapped: false, baseLabel: '初稿', targetLabel: '二版' });
+    const pTarget = resolveBlindPass(parseComparisonReport('<verdict>\nwinner: 甲\nscore_a: 7.4\nscore_b: 7.2\n</verdict>\nB'), { swapped: true, baseLabel: '初稿', targetLabel: '二版' });
+    const crossDisagree = combineCrossPassResults(pTie, pTarget, { baseLabel: '初稿', targetLabel: '二版' });
+    assert.equal(crossDisagree.finalWinner, 'TIE', 'Must stay TIE when single non-TIE winner disagrees with averaged scores');
+
+    // P1-9: parsePromptOptimization supports CRLF and strips <diagnosis> on fallback
+    const crlfOpt = parsePromptOptimization('<diagnosis>\r\n问题A\r\n</diagnosis>\r\n```md\r\n优化后正文\r\n```');
+    assert.equal(crlfOpt.diagnosis, '问题A');
+    assert.equal(crlfOpt.optimizedPrompt, '优化后正文');
+    const noTagOpt = parsePromptOptimization('<diagnosis>仅诊断说明</diagnosis>\n这里是改进后的完整提示词');
+    assert.equal(noTagOpt.optimizedPrompt, '这里是改进后的完整提示词');
+});
+
+test('P2: feedback-library repair & rebindPreset, critic-cache fallback memory, renderSimpleMarkdown hr & code', () => {
+    const broken = {
+        feedbackLibraryVersion: 1,
+        feedbackEntries: [{ id: 'x1', name: '损坏条目', content: '内容', enabled: true, always: false, presets: [{ api: 'openai', name: 'OldPreset' }] }],
+    };
+    assert.equal(ensureFeedbackLibrary(broken), true);
+    assert.ok(Array.isArray(broken.feedbackEntries[0].characters));
+    assert.equal(rebindPreset(broken, 'openai', 'OldPreset', 'NewPreset'), true);
+    assert.equal(broken.feedbackEntries[0].presets[0].name, 'NewPreset');
+
+    // renderSimpleMarkdown handles --- and protects * inside `code`
+    const mdHtml = renderSimpleMarkdown('使用 `*bold*` 标记\n---\n下一段');
+    assert.ok(mdHtml.includes('<code>*bold*</code>'));
+    assert.ok(mdHtml.includes('<hr />'));
+});
 
 console.log(`\nAll ${passed} tests passed!`);
