@@ -128,7 +128,7 @@ export function prepareDeferredMvuForJob(ctx, job, { mvu = globalThis.Mvu } = {}
     };
 
     return {
-        active: true,
+        active: !status.autoRequestEnabled,
         seeded: true,
         rollbackInfo: { swipeId, hadVariablesArray, prevSlotClone },
     };

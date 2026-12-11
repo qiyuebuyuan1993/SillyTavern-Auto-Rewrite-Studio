@@ -18,7 +18,7 @@
 export const STORY_ORACLE_SETTINGS_KEY = 'storyOracle';
 const DEFAULT_SAFE_DELAY_MS = 1500;
 const MVU_DEFERRED_SAFE_DELAY_MS = 1800;
-const FAILSAFE_RESTORE_MS = 2000;
+const FAILSAFE_RESTORE_MS = 15000;
 
 function readStoryOracleSettings(ctx, api = globalThis.StoryOracleAPI) {
     try {
@@ -108,8 +108,6 @@ export function createStoryOracleBridge({
     }
 
     function beforeMessageReceived(id, type) {
-        // Restore any stale snapshot defensively before evaluating a new event
-        restore();
         if (!isEnabled?.()) return;
         if (type === 'first_message' || type === 'quiet') return;
 
@@ -120,6 +118,9 @@ export function createStoryOracleBridge({
         const msg = Array.isArray(ctx.chat) ? ctx.chat[idx] : null;
         if (!msg || msg.is_user || msg.is_system) return;
 
+        // Restore any stale snapshot defensively only after confirming a new eligible AI event
+        restore();
+
         const so = readStoryOracleSettings(ctx, getApi?.());
         if (!so || so.autoDiagnoseEnabled !== true) return;
 
@@ -127,6 +128,7 @@ export function createStoryOracleBridge({
         if (!allowRewrite) {
             snapshot = {
                 so,
+                idx,
                 maskedAuto: true,
                 origAuto: true,
                 adjustedDelay: false,
@@ -147,6 +149,7 @@ export function createStoryOracleBridge({
         if (effectiveDelay < minDelay) {
             snapshot = {
                 so,
+                idx,
                 maskedAuto: false,
                 adjustedDelay: true,
                 hadDelay,
@@ -157,7 +160,10 @@ export function createStoryOracleBridge({
         }
     }
 
-    function afterMessageReceived() {
+    function afterMessageReceived(id, type) {
+        if (!snapshot) return;
+        if (type === 'first_message' || type === 'quiet') return;
+        if (id !== undefined && snapshot.idx !== undefined && Number(id) !== snapshot.idx) return;
         restore();
     }
 

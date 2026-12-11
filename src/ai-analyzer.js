@@ -112,13 +112,17 @@ export function parseVerdictBlock(rawText) {
     const m = raw.match(/<verdict\b[^>]*>([\s\S]*?)<\/verdict>/i);
     const body = m ? m[1] : '';
 
-    let winner = 'TIE';
+    let winner = null;
     const wMatch = body.match(/winner\s*[:：]\s*([^\r\n]+)/i);
     if (wMatch) {
-        const token = wMatch[1].trim().toUpperCase();
-        if (token.includes('甲') || token === 'A' || token.startsWith('稿件甲')) winner = 'A';
-        else if (token.includes('乙') || token === 'B' || token.startsWith('稿件乙')) winner = 'B';
-        else winner = 'TIE';
+        const rawToken = wMatch[1].trim().replace(/^[\s【\[「『"'*`]+/, '');
+        if (/^(?:TIE\b|平局|持平|难分伯仲)/i.test(rawToken)) {
+            winner = 'TIE';
+        } else if (/^(?:(?:稿件|版本)\s*)?(?:甲|A(?![A-Za-z0-9_]))/i.test(rawToken)) {
+            winner = 'A';
+        } else if (/^(?:(?:稿件|版本)\s*)?(?:乙|B(?![A-Za-z0-9_]))/i.test(rawToken)) {
+            winner = 'B';
+        }
     }
 
     const parseScore = key => {
@@ -132,12 +136,13 @@ export function parseVerdictBlock(rawText) {
     const rMatch = body.match(/reason_one_line\s*[:：]\s*([^\r\n]+)/i);
     const reason = rMatch ? rMatch[1].trim() : '';
 
-    // Enforce consistency if scores exist and model forgot winner
-    if (!wMatch && scoreA != null && scoreB != null) {
+    // Enforce consistency if scores exist and winner was missing or unparseable
+    if (!winner && scoreA != null && scoreB != null) {
         if (scoreA - scoreB >= 0.3) winner = 'A';
         else if (scoreB - scoreA >= 0.3) winner = 'B';
         else winner = 'TIE';
     }
+    if (!winner) winner = 'TIE';
 
     const stripped = raw.replace(/<verdict\b[^>]*>[\s\S]*?<\/verdict>/gi, '').trim();
     return { winner, scoreA, scoreB, reason, stripped };
@@ -284,8 +289,15 @@ export function combineCrossPassResults(pass1Resolved, pass2Resolved, { baseLabe
             finalWinner = 'TIE';
         }
     } else {
-        // One pass TIE, one pass clear winner -> lean to winner if average score agrees
-        finalWinner = w1 !== 'TIE' ? w1 : w2;
+        // One pass TIE, one pass clear winner -> lean to winner only if average score agrees
+        const candidate = w1 !== 'TIE' ? w1 : w2;
+        if (baseAvg != null && targetAvg != null) {
+            const agrees = (candidate === 'base' && baseAvg > targetAvg)
+                || (candidate === 'target' && targetAvg > baseAvg);
+            finalWinner = agrees ? candidate : 'TIE';
+        } else {
+            finalWinner = candidate;
+        }
     }
 
     const winnerName = finalWinner === 'base' ? baseLabel : (finalWinner === 'target' ? targetLabel : '难分伯仲（平局）');
@@ -445,7 +457,7 @@ export function buildPromptOptimizeMessages({
     const kindLabel = targetKind === 'critic_system'
         ? '独立审稿模型 · 系统提示词'
         : targetKind === 'dual_handoff'
-            ? '双模型模式 · 审稿转重写交接模板（保留 {{critique}} 占位符）'
+            ? '双模型模式 · 审稿转重写交接模板（必须保留 {{critique}} 与 {{quickBlock}} 占位符）'
             : '修改意见仓库条目';
 
     const sections = [
@@ -477,12 +489,13 @@ export function parsePromptOptimization(rawText) {
     let optimizedPrompt = optMatch ? optMatch[1].trim() : '';
 
     if (!optimizedPrompt) {
-        const fence = raw.match(/```(?:\w+)?\n([\s\S]*?)```/);
+        const withoutDiag = raw.replace(/<diagnosis\b[^>]*>[\s\S]*?<\/diagnosis>/gi, '').trim();
+        const fence = withoutDiag.match(/```(?:\w+)?\r?\n([\s\S]*?)```/);
         if (fence && fence[1].trim()) {
             optimizedPrompt = fence[1].trim();
-            if (!diagnosis) diagnosis = raw.replace(fence[0], '').trim();
+            if (!diagnosis) diagnosis = withoutDiag.replace(fence[0], '').trim();
         } else {
-            optimizedPrompt = raw;
+            optimizedPrompt = withoutDiag;
         }
     }
 

@@ -40,8 +40,23 @@ export function normalizeEntry(input = {}) {
     return entry;
 }
 
+function isValidEntryShape(item) {
+    return Boolean(item && typeof item === 'object'
+        && typeof item.id === 'string' && item.id
+        && typeof item.name === 'string'
+        && typeof item.content === 'string'
+        && (item.scope === 'unified' || item.scope === 'dual' || item.scope === 'both')
+        && typeof item.enabled === 'boolean'
+        && Number.isFinite(item.order)
+        && typeof item.always === 'boolean'
+        && (item.match === 'any' || item.match === 'all')
+        && Array.isArray(item.presets)
+        && Array.isArray(item.characters));
+}
+
 export function ensureFeedbackLibrary(settings, initialName = '常驻修改意见') {
-    if (settings.feedbackLibraryVersion === 1 && Array.isArray(settings.feedbackEntries)) return false;
+    if (settings.feedbackLibraryVersion === 1 && Array.isArray(settings.feedbackEntries)
+        && settings.feedbackEntries.every(isValidEntryShape)) return false;
     const existing = Array.isArray(settings.feedbackEntries) ? settings.feedbackEntries : null;
     settings.feedbackEntries = existing ? existing.filter(item => item && typeof item === 'object').map(normalizeEntry)
         : [normalizeEntry({ name: initialName, content: settings.feedback ?? '', scope: 'unified', order: 1, always: true })];
@@ -157,8 +172,35 @@ export function rebindCharacter(settings, oldAvatar, newAvatar) {
         ?? newAvatar.replace(/\.[^.]+$/, '');
     let changed = false;
     for (const entry of settings.feedbackEntries ?? []) {
+        if (!Array.isArray(entry?.characters)) continue;
         for (const binding of entry.characters) if (binding.avatar === oldAvatar) {
             binding.avatar = newAvatar; binding.name = name; changed = true;
+        }
+    }
+    return changed;
+}
+
+export function rebindPreset(settings, api, oldName, newName) {
+    if (!api || !oldName || !newName || oldName === newName) return false;
+    const normApi = api === 'koboldhorde' ? 'kobold' : api;
+    let changed = false;
+    for (const entry of settings.feedbackEntries ?? []) {
+        if (!Array.isArray(entry?.presets)) continue;
+        let entryChanged = false;
+        const seen = new Set();
+        const next = [];
+        for (const binding of entry.presets) {
+            const target = (binding.api === normApi && binding.name === oldName)
+                ? { api: binding.api, name: newName }
+                : binding;
+            if (target !== binding) entryChanged = true;
+            const k = presetKey(target);
+            if (!seen.has(k)) { seen.add(k); next.push(target); }
+            else entryChanged = true;
+        }
+        if (entryChanged) {
+            entry.presets = next;
+            changed = true;
         }
     }
     return changed;

@@ -253,7 +253,7 @@ function mapPositionEnum(position, promptTypes = DEFAULT_PROMPT_TYPES) {
     return promptTypes.IN_CHAT ?? 1;
 }
 
-export function clearRewriterExtraPrompts(ctx, job) {
+export function clearRewriterExtraPrompts(ctx, job, { keepArmed = false } = {}) {
     if (!job) return;
     const keys = Array.isArray(job.extraInjectionKeys) ? job.extraInjectionKeys : [];
     const extPrompts = ctx?.extensionPrompts;
@@ -263,7 +263,7 @@ export function clearRewriterExtraPrompts(ctx, job) {
         }
     }
     job.extraInjectionKeys = [];
-    job.extraPromptArmed = false;
+    if (!keepArmed) job.extraPromptArmed = false;
 }
 
 export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
