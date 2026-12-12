@@ -296,6 +296,17 @@ export function createPresetRouting({
             console.warn('[Auto Rewrite Studio] sanitizeServiceSettings on preset acquire failed:', err);
         }
 
+        const initialPresetName = live.preset_settings_openai;
+        const applied = new Map();
+        for (const settingKey of saved.keys()) {
+            const had = Object.hasOwn(live, settingKey);
+            let sig;
+            if (had) {
+                try { sig = JSON.stringify(live[settingKey]); } catch { sig = undefined; }
+            }
+            applied.set(settingKey, { had, sig });
+        }
+
         active = { targetName, saved };
         let released = false;
 
@@ -303,22 +314,38 @@ export function createPresetRouting({
             active: true,
             name: targetName,
             label: promptsOnly ? `${targetName}（仅提示词）` : targetName,
-            release() {
+            release({ preserveExternal = true, skipRestore = false } = {}) {
                 if (released) return;
                 released = true;
-                for (const [settingKey, snap] of saved.entries()) {
-                    if (snap.had) live[settingKey] = snap.value;
-                    else delete live[settingKey];
+                const presetSwitchedExternally = preserveExternal && live.preset_settings_openai !== initialPresetName;
+                if (!skipRestore && !presetSwitchedExternally) {
+                    for (const [settingKey, snap] of saved.entries()) {
+                        if (preserveExternal) {
+                            const app = applied.get(settingKey);
+                            const curHad = Object.hasOwn(live, settingKey);
+                            let curSig;
+                            if (curHad) {
+                                try { curSig = JSON.stringify(live[settingKey]); } catch { curSig = undefined; }
+                            }
+                            if (app && (curHad !== app.had || (app.sig !== undefined && curSig !== app.sig))) {
+                                continue;
+                            }
+                        }
+                        if (snap.had) live[settingKey] = snap.value;
+                        else delete live[settingKey];
+                    }
                 }
                 active = null;
-                try {
-                    const pmgr = typeof getPromptManager === 'function' ? getPromptManager() : null;
-                    pmgr?.sanitizeServiceSettings?.();
-                    pmgr?.renderDebounced?.();
-                } catch (err) {
-                    console.warn('[Auto Rewrite Studio] PromptManager restore render failed:', err);
+                if (!skipRestore && !presetSwitchedExternally) {
+                    try {
+                        const pmgr = typeof getPromptManager === 'function' ? getPromptManager() : null;
+                        pmgr?.sanitizeServiceSettings?.();
+                        pmgr?.renderDebounced?.();
+                    } catch (err) {
+                        console.warn('[Auto Rewrite Studio] PromptManager restore render failed:', err);
+                    }
+                    getContext?.()?.saveSettingsDebounced?.();
                 }
-                getContext?.()?.saveSettingsDebounced?.();
             },
         };
     }

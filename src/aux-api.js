@@ -121,20 +121,61 @@ export function extractTextFromResponse(data) {
     return '';
 }
 
-async function readSseStream(resp, onChunk) {
+function extractDeltaText(json) {
+    const choice = json?.choices?.[0];
+    const candidates = [
+        choice?.delta?.content,
+        choice?.message?.content,
+        choice?.text,
+        json?.delta?.text,
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate) return candidate;
+        if (Array.isArray(candidate)) {
+            const joined = candidate.map(part => (typeof part === 'string' ? part : part?.text ?? '')).join('');
+            if (joined) return joined;
+        }
+    }
+    return '';
+}
+
+function formatApiErrorMessage(errObj, fallback) {
+    if (typeof errObj === 'string' && errObj.trim()) return errObj.trim();
+    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string' && errObj.message.trim()) {
+        return errObj.message.trim();
+    }
+    return fallback;
+}
+
+export async function readSseStream(resp, onChunk) {
+    const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+        const data = await resp.json().catch(() => null);
+        if (data?.error) {
+            throw new AuxApiError(formatApiErrorMessage(data.error, '副模型返回错误'));
+        }
+        return extractTextFromResponse(data);
+    }
+
     const reader = resp.body?.getReader();
     if (!reader) {
         const data = await resp.json().catch(() => null);
+        if (data?.error) {
+            throw new AuxApiError(formatApiErrorMessage(data.error, '副模型返回错误'));
+        }
         return extractTextFromResponse(data);
     }
 
     const decoder = new TextDecoder();
     let buf = '';
     let out = '';
+    let sawDataLine = false;
+    let rawFallback = '';
 
     const handleLine = line => {
         const trimmed = line.trim();
         if (!trimmed || !trimmed.startsWith('data:')) return;
+        sawDataLine = true;
         const payload = trimmed.slice(5).trim();
         if (payload === '[DONE]') return;
         let json;
@@ -144,12 +185,10 @@ async function readSseStream(resp, onChunk) {
             return;
         }
         if (json?.error) {
-            throw new AuxApiError(json.error.message || '副模型流式返回错误');
+            throw new AuxApiError(formatApiErrorMessage(json.error, '副模型流式返回错误'));
         }
-        const delta = json?.choices?.[0]?.delta?.content
-            ?? json?.choices?.[0]?.message?.content
-            ?? json?.choices?.[0]?.text;
-        if (typeof delta === 'string' && delta) {
+        const delta = extractDeltaText(json);
+        if (delta) {
             out += delta;
             try {
                 onChunk?.(out, delta);
@@ -164,12 +203,18 @@ async function readSseStream(resp, onChunk) {
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            buf += decoder.decode(value, { stream: true });
+            const decoded = decoder.decode(value, { stream: true });
+            if (!sawDataLine && rawFallback.length < 32768) {
+                rawFallback += decoded;
+            }
+            buf += decoded;
             const lines = buf.split('\n');
             buf = lines.pop() ?? '';
             for (const line of lines) handleLine(line);
         }
-        buf += decoder.decode();
+        const tail = decoder.decode();
+        if (!sawDataLine && rawFallback.length < 32768) rawFallback += tail;
+        buf += tail;
         if (buf) {
             for (const line of buf.split('\n')) handleLine(line);
         }
@@ -178,35 +223,59 @@ async function readSseStream(resp, onChunk) {
         if (!finished) reader.cancel().catch(() => {});
     }
 
+    if (!out.trim() && !sawDataLine && rawFallback.trim()) {
+        let parsed = null;
+        try {
+            parsed = JSON.parse(rawFallback.trim());
+        } catch {
+            parsed = null;
+        }
+        if (parsed?.error) {
+            throw new AuxApiError(formatApiErrorMessage(parsed.error, '副模型返回错误'));
+        }
+        const fallbackText = extractTextFromResponse(parsed);
+        if (fallbackText) return fallbackText;
+    }
+
     return out.trim();
 }
 
 export function buildCustomProxyBody(customApi, messages, stream) {
     const reverseProxy = normalizeBaseUrl(customApi.url);
     const effort = String(customApi.reasoningEffort || '').trim();
+    const apiKey = String(customApi.key || '').trim();
+    const hasTemp = customApi.temperature !== '' && customApi.temperature != null && Number.isFinite(Number(customApi.temperature));
+    const maxTokNum = customApi.maxTokens !== '' && customApi.maxTokens != null ? Number(customApi.maxTokens) : NaN;
     const common = {
         model: String(customApi.model || '').trim(),
         messages,
-        temperature: Number.isFinite(Number(customApi.temperature)) ? Number(customApi.temperature) : 0.6,
-        max_tokens: Number.isFinite(Number(customApi.maxTokens)) ? Number(customApi.maxTokens) : 4096,
+        temperature: hasTemp ? Number(customApi.temperature) : 0.6,
+        max_tokens: Number.isFinite(maxTokNum) && maxTokNum > 0 ? Math.floor(maxTokNum) : 4096,
         stream: Boolean(stream),
-        tool_choice: 'none',
     };
+    if (Array.isArray(customApi.tools) && customApi.tools.length > 0) {
+        common.tool_choice = 'none';
+    }
 
-    const body = effort
-        ? {
+    let body;
+    if (effort) {
+        body = {
             chat_completion_source: 'custom',
             custom_url: reverseProxy,
-            custom_include_headers: JSON.stringify({ Authorization: `Bearer ${customApi.key || ''}` }),
             custom_include_body: JSON.stringify({ reasoning_effort: effort }),
             ...common,
+        };
+        if (apiKey) {
+            body.custom_include_headers = JSON.stringify({ Authorization: `Bearer ${apiKey}` });
         }
-        : {
+    } else {
+        body = {
             chat_completion_source: 'openai',
             reverse_proxy: reverseProxy,
             proxy_password: customApi.key || '',
             ...common,
         };
+    }
 
     const excludeList = Array.isArray(customApi.excludeParams)
         ? customApi.excludeParams
@@ -323,8 +392,8 @@ async function callViaCustomOpenAi(ctx, config, messages, { signal, onChunk, lab
     const stream = Boolean(customApi.stream);
     const body = buildCustomProxyBody({
         ...customApi,
-        maxTokens: config.maxTokens ?? customApi.maxTokens,
-        temperature: config.temperature ?? customApi.temperature,
+        maxTokens: (config.maxTokens !== '' && config.maxTokens != null) ? config.maxTokens : customApi.maxTokens,
+        temperature: (config.temperature !== '' && config.temperature != null) ? config.temperature : customApi.temperature,
     }, messages, stream);
 
     const headers = typeof ctx?.getRequestHeaders === 'function'
@@ -353,7 +422,7 @@ async function callViaCustomOpenAi(ctx, config, messages, { signal, onChunk, lab
 
         const data = await resp.json();
         if (data?.error) {
-            throw new AuxApiError(data.error.message || `${label}返回错误`);
+            throw new AuxApiError(formatApiErrorMessage(data.error, `${label}返回错误`));
         }
 
         const content = extractTextFromResponse(data);

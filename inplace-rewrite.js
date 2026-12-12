@@ -77,12 +77,25 @@ function inplaceTransaction(message, id = null) {
     return null;
 }
 
-export function ownsInplace(job) {
+export function ownsInplace(job, { expectedSwipe = null, expectedSwipeCount = null, checkDraft = false } = {}) {
     const ctx = getContext();
-    return keyOf(ctx) === job.key && ctx.chat[job.index] === job.source
-        && Boolean(inplaceTransaction(job.source, job.id))
-        && job.prefix.every((message, i) => ctx.chat[i] === message)
-        && !ctx.chat.slice(job.index + 1).some(message => message.is_user);
+    if (keyOf(ctx) !== job.key || ctx.chat[job.index] !== job.source
+        || !inplaceTransaction(job.source, job.id)
+        || !job.prefix.every((message, i) => ctx.chat[i] === message)
+        || ctx.chat.slice(job.index + 1).some(message => message.is_user)) {
+        return false;
+    }
+    if (expectedSwipe !== null && (job.source.swipe_id ?? 0) !== expectedSwipe) {
+        return false;
+    }
+    if (expectedSwipeCount !== null) {
+        const count = Array.isArray(job.source.swipes) ? job.source.swipes.length : 1;
+        if (count !== expectedSwipeCount) return false;
+    }
+    if (checkDraft && job.source.mes !== job.attempt?.text) {
+        return false;
+    }
+    return true;
 }
 
 export function clearInplacePrompts(job) {
@@ -202,10 +215,33 @@ export function getInplaceReply(job) {
 
 export function rememberStoppedInplace(job) {
     if (!ownsInplace(job) || !usable(job.stoppedDraft)) return;
-    const record = inplaceTransaction(job.source, job.id);
-    if (!record) return;
+    let record = job.source.extra?.[TRANSACTION];
+    if (!record || record.id !== job.id || (!record.draft && !record.original)) {
+        const marker = inplaceTransaction(job.source, job.id);
+        if (!marker) return;
+        const draftInfo = info(stripTransaction(clone(job.original)));
+        job.source.extra ??= {};
+        record = {
+            id: job.id,
+            index: job.index,
+            swipeId: job.attempt.swipeId,
+            swipeCount: Math.max(job.original?.swipes?.length || 0, job.attempt.swipeId + 1),
+            hadSwipes: Array.isArray(job.original?.swipes) && job.original.swipes.length > 0,
+            hadSwipeId: job.original?.swipe_id !== undefined,
+            draft: {
+                mes: job.attempt.text,
+                send_date: draftInfo.send_date,
+                gen_started: draftInfo.gen_started,
+                gen_finished: draftInfo.gen_finished,
+                title: job.original?.title,
+                extra: clone(draftInfo.extra),
+            },
+        };
+        job.source.extra[TRANSACTION] = record;
+    }
     const draft = clone(job.stoppedDraft);
     delete draft.extra?.[TRANSACTION];
+    delete draft.extra?.auto_rewrite_mvu;
     record.stopped = { draft, targetSwipe: job.targetSwipe, resultIndex: job.stoppedIndex,
         timing: clone(job.timing), automatic: job.automatic };
 }
@@ -265,7 +301,10 @@ function describeChatChangesAfterSave(ctx, snapshot) {
 }
 
 export async function commitInplace(job, result) {
-    if (!ownsInplace(job)) throw new Error('聊天已变化，未覆盖新的聊天内容');
+    if (!ownsInplace(job, {
+        expectedSwipe: job.expectedResultSwipe ?? null,
+        expectedSwipeCount: job.expectedResultSwipeCount ?? null,
+    })) throw new Error('聊天已变化，未覆盖新的聊天内容');
     const ctx = getContext();
     const original = stripTransaction(clone(job.original));
     original.swipes ??= [original.mes];
@@ -294,6 +333,7 @@ export async function commitInplace(job, result) {
     // Preserve any native tool-continuation records as an archive on this swipe.
     // Never copy tool invocations into prose or silently discard plugin records.
     const intermediates = ctx.chat.slice(job.index + 1).filter((m, offset) => m !== result
+        && (job.resultIndex == null || job.index + 1 + offset !== job.resultIndex)
         && (!job.stopRequested || job.index + 1 + offset !== job.stoppedIndex));
     if (intermediates.length) final.extra[REVISION].intermediates = clone(intermediates);
     final.swipes = [...original.swipes, final.mes];
@@ -400,6 +440,17 @@ export async function restoreInplace(job) {
     clearInplacePrompts(job);
     const ctx = getContext();
     if (keyOf(ctx) !== job.key || ctx.chat[job.index] !== job.source) return false;
+    if (job.preserveExternalSwipe) {
+        // A host edit or explicit swipe took ownership. Clear only our recovery
+        // markers; restoring the old message object here would undo that action.
+        for (const extra of [job.source.extra, ...(job.source.swipe_info ?? []).map(entry => entry?.extra)]) {
+            if (extra?.[TRANSACTION]?.id === job.id) delete extra[TRANSACTION];
+            if (extra?.auto_rewrite_mvu?.id === job.id) delete extra.auto_rewrite_mvu;
+        }
+        job.settled = true;
+        await ctx.saveChat();
+        return false;
+    }
     const record = inplaceTransaction(job.source, job.id);
     if (!record && job.mvu) {
         restoreMvu(job);
@@ -423,18 +474,61 @@ export async function recoverInplace() {
     const ctx = getContext();
     const index = ctx.chat.findIndex(m => m.extra?.[TRANSACTION]?.original || m.extra?.[TRANSACTION]?.draft);
     if (index < 0) {
-        // Silently prune stale transaction entries left inside swipe_info from
-        // older failed swipes so bloated chats slim down automatically.
+        // Recover any stopped draft or MVU snapshot left solely on swipe_info when
+        // native swipe failure overwrote message.extra via syncSwipeToMes().
+        for (let msgIdx = 0; msgIdx < ctx.chat.length; msgIdx++) {
+            const message = ctx.chat[msgIdx];
+            if (message?.extra?.[TRANSACTION] || !Array.isArray(message?.swipe_info)) continue;
+            for (let sIdx = 0; sIdx < message.swipe_info.length; sIdx++) {
+                const entry = message.swipe_info[sIdx];
+                const marker = entry?.extra?.[TRANSACTION];
+                if (marker && usable(marker.stopped?.draft) && typeof message.swipes?.[sIdx] === 'string') {
+                    const fallbackRecord = {
+                        ...marker,
+                        swipeId: sIdx,
+                        swipeCount: Math.max(sIdx + 1, Number.isInteger(marker.stopped.targetSwipe) ? marker.stopped.targetSwipe : message.swipes.length),
+                        hadSwipes: true,
+                        hadSwipeId: true,
+                        draft: {
+                            mes: message.swipes[sIdx],
+                            send_date: entry.send_date ?? message.send_date,
+                            gen_started: entry.gen_started ?? message.gen_started,
+                            gen_finished: entry.gen_finished ?? message.gen_finished,
+                            title: message.title,
+                            extra: clone(entry.extra ?? {}),
+                        },
+                    };
+                    const original = rebuildOriginal(message, fallbackRecord);
+                    const job = { id: marker.id, index: msgIdx, source: message, original,
+                        key: keyOf(ctx), prefix: ctx.chat.slice(0, msgIdx),
+                        attempt: { swipeId: sIdx, text: original.mes },
+                        targetSwipe: marker.stopped.targetSwipe, stoppedIndex: marker.stopped.resultIndex,
+                        timing: marker.stopped.timing, automatic: marker.stopped.automatic,
+                        stopRequested: true, mvu: mvuTransaction(message, marker.id) };
+                    const result = clone(marker.stopped.draft);
+                    await finishMvu(job, result, () => ownsInplace(job));
+                    await commitInplace(job, result);
+                    return 'stopped';
+                }
+            }
+        }
+        // Restore orphaned MVU transactions before pruning stale swipe_info markers.
         let pruned = false;
-        for (const message of ctx.chat) {
+        for (let msgIdx = 0; msgIdx < ctx.chat.length; msgIdx++) {
+            const message = ctx.chat[msgIdx];
             if (message?.extra?.[TRANSACTION] || !Array.isArray(message?.swipe_info)) continue;
             for (const entry of message.swipe_info) {
-                if (entry?.extra && Object.hasOwn(entry.extra, TRANSACTION)) {
-                    delete entry.extra[TRANSACTION];
+                if (entry?.extra && Object.hasOwn(entry.extra, 'auto_rewrite_mvu') && !message.extra?.auto_rewrite_mvu) {
+                    const mvuRec = entry.extra.auto_rewrite_mvu;
+                    if (mvuRec && typeof mvuRec === 'object' && mvuRec.original && Number.isInteger(mvuRec.swipe)) {
+                        const restoreChat = msgIdx === ctx.chat.length - 1 && (message.swipe_id ?? 0) === mvuRec.swipe;
+                        restoreMvu({ id: mvuRec.id, source: message }, { restoreChat });
+                    }
+                    if (Object.hasOwn(entry.extra, 'auto_rewrite_mvu')) delete entry.extra.auto_rewrite_mvu;
                     pruned = true;
                 }
-                if (entry?.extra && Object.hasOwn(entry.extra, 'auto_rewrite_mvu') && !message.extra?.auto_rewrite_mvu) {
-                    delete entry.extra.auto_rewrite_mvu;
+                if (entry?.extra && Object.hasOwn(entry.extra, TRANSACTION)) {
+                    delete entry.extra[TRANSACTION];
                     pruned = true;
                 }
             }
@@ -456,5 +550,5 @@ export async function recoverInplace() {
         return 'stopped';
     }
     return restoreInplace({ id: record.id, index, source, original,
-        key: keyOf(ctx), prefix: ctx.chat.slice(0, index), recovering: true });
+        key: keyOf(ctx), prefix: ctx.chat.slice(0, index), recovering: true, mvu: mvuTransaction(source, record.id) });
 }

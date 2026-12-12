@@ -10,13 +10,16 @@ export function createStaleStreamGuard({
     stoppedGraceMs = 400,
     abortedGraceMs = 600,
     finishedGraceMs = 3000,
+    unflaggedGraceMs = 10000,
 } = {}) {
     let trackedStream = null;
     let idleSince = 0;
+    let unflaggedIdleSince = 0;
 
     function reset() {
         trackedStream = null;
         idleSince = 0;
+        unflaggedIdleSince = 0;
     }
 
     /**
@@ -36,10 +39,12 @@ export function createStaleStreamGuard({
         if (stream !== trackedStream) {
             trackedStream = stream;
             idleSince = 0;
+            unflaggedIdleSince = 0;
         }
         // Never treat a stream as stale while ST core still reports active generation, saving, or swiping
         if (isSendPress || isChatSaving || isSwiping) {
             idleSince = 0;
+            unflaggedIdleSince = 0;
             return false;
         }
 
@@ -49,9 +54,14 @@ export function createStaleStreamGuard({
 
         if (!isStopped && !isAborted && !isFinishing) {
             idleSince = 0;
-            return false;
+            if (!unflaggedIdleSince) {
+                unflaggedIdleSince = now;
+                return false;
+            }
+            return (now - unflaggedIdleSince) >= unflaggedGraceMs;
         }
 
+        unflaggedIdleSince = 0;
         if (!idleSince) {
             idleSince = now;
             return false;
@@ -71,7 +81,7 @@ export function createStaleStreamGuard({
         if (stream && isStale(stream, state)) {
             return '';
         }
-        if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped) {
+        if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped || stream?.abortController?.signal?.aborted) {
             return '正在完成回复收尾';
         }
         if (state.isSendPress || stream) {

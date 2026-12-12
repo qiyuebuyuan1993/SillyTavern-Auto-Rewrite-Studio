@@ -24,13 +24,8 @@ export function extractProse(rawText, { stripAnalysis = true } = {}) {
     let working = raw;
     const notes = [];
 
-    // Handle the legacy <pre>...<pre> double opening tag quirk if present
-    const malformedPre = working.match(/<pre\b[^>]*>([\s\S]*?)<pre\b[^>]*>/i);
-    if (malformedPre && !/<\/pre>/i.test(malformedPre[0])) {
-        notes.push(malformedPre[1].trim());
-        working = working.replace(malformedPre[0], '');
-    }
-
+    // Strip properly closed analysis/thinking/variable tags first so <pre>...<pre>...</pre>
+    // does not leave orphaned closing tags in prose.
     for (const pattern of ANALYSIS_TAG_PATTERNS) {
         working = working.replace(pattern, match => {
             const inner = match.replace(/^<[^>]+>|<\/[^>]+>$/g, '').trim();
@@ -39,13 +34,16 @@ export function extractProse(rawText, { stripAnalysis = true } = {}) {
         });
     }
 
-    // If the model wrapped final prose in <content>...</content>, unwrap cleanly
-    const contentMatch = working.match(/<content\b[^>]*>([\s\S]*?)<\/content>/i);
-    if (contentMatch && contentMatch[1].trim()) {
-        working = contentMatch[1];
-    } else {
-        working = working.replace(/<\/?content\b[^>]*>/gi, '');
+    // Handle the legacy <pre>...<pre> double opening tag quirk if still present
+    const malformedPre = working.match(/<pre\b[^>]*>([\s\S]*?)<pre\b[^>]*>/i);
+    if (malformedPre && !/<\/pre>/i.test(malformedPre[0])) {
+        notes.push(malformedPre[1].trim());
+        working = working.replace(malformedPre[0], '');
     }
+
+    // Unwrap all <content>...</content> blocks cleanly without discarding text outside or in subsequent blocks
+    working = working.replace(/<content\b[^>]*>([\s\S]*?)<\/content>/gi, (_, inner) => inner);
+    working = working.replace(/<\/?content\b[^>]*>/gi, '');
 
     const prose = working.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     return {

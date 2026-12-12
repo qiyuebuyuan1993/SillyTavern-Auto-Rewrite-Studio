@@ -70,16 +70,62 @@ function oneLine(str) {
     return String(str ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
 }
 
+function isFrontendDivNoise(block) {
+    if (block.length <= 500) return false;
+    const openEnd = block.indexOf('>');
+    const openTag = openEnd >= 0 ? block.slice(0, openEnd + 1) : '';
+    const hasInlineStyle = /\bstyle\s*=\s*["'][^"']{12,}/i.test(openTag);
+    const hasUiAttr = /\b(?:class|id|data-[\w-]+)\s*=\s*["'][^"']*(?:status|panel|hud|widget|card|sidebar|modal|overlay|dashboard|statusbar|theme|arw|mvu|bbs|wrapper|container|grid|flex)/i.test(openTag);
+    const textOnly = block.replace(/<[^>]+>/g, '').replace(/\s+/g, '');
+    const tagCount = (block.match(/<[^>]+>/g) || []).length;
+    const tagRatio = block.length > 0 ? (block.length - textOnly.length) / block.length : 0;
+    if (tagRatio >= 0.45 && tagCount >= 6) return true;
+    if ((hasInlineStyle || hasUiAttr) && (tagCount >= 4 || tagRatio >= 0.25)) return true;
+    return false;
+}
+
+function stripFrontendDivBlocks(text) {
+    if (!/<div\b/i.test(text)) return text;
+    const tokenRe = /<\/?div\b[^>]*>/gi;
+    let out = '';
+    let cursor = 0;
+    let depth = 0;
+    let blockStart = -1;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+        const isClose = m[0].startsWith('</');
+        if (!isClose) {
+            if (depth === 0) {
+                out += text.slice(cursor, m.index);
+                blockStart = m.index;
+            }
+            depth++;
+        } else if (depth > 0) {
+            depth--;
+            if (depth === 0 && blockStart >= 0) {
+                const blockEnd = m.index + m[0].length;
+                const block = text.slice(blockStart, blockEnd);
+                if (!isFrontendDivNoise(block)) {
+                    out += block;
+                }
+                cursor = blockEnd;
+                blockStart = -1;
+            }
+        }
+    }
+    out += text.slice(depth > 0 && blockStart >= 0 ? blockStart : cursor);
+    return out;
+}
+
 export function stripFrontendNoise(text) {
-    return String(text ?? '')
+    const stripped = String(text ?? '')
         .replace(/<!--[\s\S]*?-->/g, '')
         .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
         .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '')
         .replace(/<!doctype\s+html[\s\S]*?<\/html>/gi, m => (m.length > 600 ? '' : m))
-        .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}/g, '[image-base64]')
-        .replace(/<div\b[^>]*>[\s\S]*?<\/div>/gi, m => (m.length > 500 ? '' : m))
-        .trim();
+        .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}/g, '[image-base64]');
+    return stripFrontendDivBlocks(stripped).trim();
 }
 
 function cleanHistoryText(text) {
@@ -542,6 +588,9 @@ export function buildRewriteInstructionFromCritique({
             out = `${extraBlocks.join('\n\n')}\n\n${out}`;
         }
     }
+    if (quickBlock && !tpl.includes('{{quickBlock}}') && !tpl.includes('{{quickFeedback}}')) {
+        out = `${out.trim()}\n${quickBlock.trim()}`;
+    }
     if (baseBlock && !tpl.includes('{{baseFeedback}}')) {
         out += baseBlock;
     }
@@ -606,13 +655,19 @@ export async function runCriticStage({
     });
 
     const substitute = text => (typeof ctx?.substituteParams === 'function' ? ctx.substituteParams(text) : text);
+    const substitutedBundle = {
+        ...contextBundle,
+        charCard: contextBundle.charCard ? substitute(contextBundle.charCard) : '',
+        worldInfo: contextBundle.worldInfo ? substitute(contextBundle.worldInfo) : '',
+        externalMemory: contextBundle.externalMemory ? substitute(contextBundle.externalMemory) : '',
+    };
     const messages = buildCriticMessages({
         draftText,
         baseFeedback: substitute(baseFeedback),
         quickText: substitute(quickText),
         quickMode,
         criticSystemPrompt: substitute(criticConfig?.systemPrompt || DEFAULT_CRITIC_SYSTEM_PROMPT),
-        contextBundle,
+        contextBundle: substitutedBundle,
     });
 
     const startedAt = Date.now();

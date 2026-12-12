@@ -62,7 +62,7 @@ globalThis.dispatchEvent = window.dispatchEvent.bind(window);
 globalThis.$ = () => ({ on() {}, off() {} });
 
 const { enable, disable } = await import('../index.js');
-const { prepareInplace, commitInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
+const { prepareInplace, commitInplace, restoreInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
 const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
 const { CHAT_MESSAGE_ID, promptManager } = await import('./fixture-host/openai.js');
@@ -192,8 +192,22 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     const skipCot = createEntryFromTemplate('skip_cot');
     const result = Promise.withResolvers();
     const saved = Promise.withResolvers();
+    const knotsChecked = Promise.withResolvers();
+    let knotsBusy = false;
+    let savedRewriteCount = 0;
+    globalThis.qqj_v3_public_bridge_v1 = {
+        getStudioRewriteBlocker() {
+            if (!knotsBusy) return '';
+            knotsChecked.resolve();
+            return 'fixture: Knots is writing';
+        },
+    };
+    t.after(() => { delete globalThis.qqj_v3_public_bridge_v1; });
     const firstReply = { is_user: false, mes: '本轮初稿', swipe_id: 0, swipes: ['本轮初稿'], swipe_info: [{ extra: {} }], extra: {} };
-    ctx.eventSource.on('auto-rewrite-studio:rewrite-saved', saved.resolve);
+    ctx.eventSource.on('auto-rewrite-studio:rewrite-saved', event => {
+        savedRewriteCount++;
+        saved.resolve(event);
+    });
     ctx.stopGeneration = () => { result.reject(new Error('TT unexpectedly stopped')); };
     ctx.swipe = { async to() {
         try {
@@ -234,6 +248,7 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
             firstReply.mes = 'Studio 成稿';
             firstReply.swipes.push(firstReply.mes);
             firstReply.swipe_info.push({ extra: {} });
+            knotsBusy = true;
             result.resolve();
         } catch (error) {
             result.reject(error);
@@ -261,7 +276,12 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
     await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 3, 'normal');
     idle.resolve();
     await result.promise;
+    await knotsChecked.promise;
+    assert.equal(firstReply.extra[REVISION], undefined, 'Studio must not overwrite Knots during its write');
+    assert.equal(savedRewriteCount, 0, 'Veridis is notified only after the guarded save');
+    knotsBusy = false;
     assert.equal((await saved.promise).messageId, 3);
+    assert.equal(savedRewriteCount, 1);
     await new Promise(setImmediate);
     assert.equal(bridge.defersAutomaticCharacterAnalysis(ctx.chat), false, 'holding ends with the rewrite');
     assert.deepEqual(preset, ['main', 'chatHistory', 'prefill']);
@@ -534,3 +554,33 @@ for (const [label, options, reason] of [
         ]);
     });
 }
+
+test('TT rejects a stale target swipe without saving over another page', async () => {
+    const { source, job, result, states } = await prepareJob();
+    job.expectedResultSwipe = source.swipe_id;
+    job.expectedResultSwipeCount = source.swipes.length;
+    source.swipe_id = 0;
+    source.mes = source.swipes[0];
+    const selected = source.mes;
+    await assert.rejects(commitInplace(job, result));
+    assert.equal(states.length, 0);
+    assert.equal(source.swipe_id, 0);
+    assert.equal(source.mes, selected);
+});
+
+test('TT cancelled restore never undoes a host edit or selected page', async () => {
+    for (const page of [0, 1]) {
+        const { source, job, states } = await prepareJob();
+        source.swipe_id = page;
+        source.mes = 'Edited by the host';
+        source.swipes[page] = source.mes;
+        job.preserveExternalSwipe = true;
+        await restoreInplace(job);
+        assert.equal(states.length, 1);
+        assert.equal(source.swipe_id, page);
+        assert.equal(source.swipes[page], 'Edited by the host');
+        assert.equal(source.mes, 'Edited by the host');
+        const extra = [source.extra, ...source.swipe_info.map(entry => entry.extra)];
+        assert.ok(extra.every(value => Object.values(value).every(item => item?.id !== job.id)));
+    }
+});

@@ -47,17 +47,26 @@ export function renderSimpleMarkdown(md) {
     };
 
     const inline = raw => {
-        let s = escapeHtml(raw);
-        s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+        const codes = [];
+        let s = escapeHtml(raw).replace(/`([^`]+)`/g, (_, code) => {
+            const idx = codes.length;
+            codes.push(`<code>${code}</code>`);
+            return `\u0000CODE${idx}\u0000`;
+        });
         s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
         s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-        return s;
+        return s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
     };
 
     for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line) {
             closeLists();
+            continue;
+        }
+        if (/^-{3,}$/.test(line)) {
+            closeLists();
+            out.push('<hr />');
             continue;
         }
         if (/^#{1,3}\s+/.test(line)) {
