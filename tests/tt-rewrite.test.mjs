@@ -74,7 +74,7 @@ const { compareTtRequestStructure, readTtRequestStructure } = await import('../s
 const runtime = Symbol.for('st.auto-rewrite-studio.runtime');
 const veridisDiffs = '__blai_diff_branch_meta';
 const eventTypes = Object.fromEntries(['GENERATION_STARTED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_RECEIVED', 'CHARACTER_MESSAGE_RENDERED',
-    'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'STREAM_TOKEN_RECEIVED',
+    'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'STREAM_TOKEN_RECEIVED', 'CHAT_LOADED', 'CHAT_CHANGED',
     'GENERATE_AFTER_DATA', 'CHAT_COMPLETION_PROMPT_READY', 'CHAT_COMPLETION_SETTINGS_READY'].map(name => [name, name]));
 
 function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
@@ -96,6 +96,7 @@ function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
                 if (!listeners.has(name)) listeners.set(name, new Set());
                 listeners.get(name).add(listener);
             },
+            makeFirst(name, listener) { listeners.set(name, new Set([listener, ...(listeners.get(name) ?? [])])); },
             removeListener(name, listener) { listeners.get(name)?.delete(listener); },
             async emit(name, ...args) {
                 emitted.push([name, ...args]);
@@ -443,6 +444,173 @@ function setupRewrite(t, flags, { tt = true, stop = false } = {}) {
 async function finishRewrite(ctx) {
     while (globalThis[runtime].hasRewriteWork(ctx.chat)) await new Promise(setImmediate);
 }
+
+async function rewriteThirdPage(t, tt = true) {
+    const host = setupRewrite(t, { auto: false }, { tt });
+    const { ctx, source } = host;
+    source.swipes = ['第一版', '第二版', '第三版'];
+    source.swipe_info = source.swipes.map(() => ({ extra: {} }));
+    source.swipe_id = 2;
+    source.mes = source.swipes[2];
+    await ctx.onRewrite(ctx.getView().reply);
+    await finishRewrite(ctx);
+    assert.equal(source.swipe_id, 3);
+    assert.equal(source.extra[REVISION].sourceSwipe, 2);
+    return host;
+}
+
+for (const tt of [true, false]) {
+    test(`${tt ? 'TT' : 'ST'} rewriting page 3 marks only page 4, never the next native swipes`,
+        { timeout: 2500 }, async t => {
+        const { ctx, source, states } = await rewriteThirdPage(t, tt);
+        const fourth = structuredClone(source.swipe_info[3]);
+        const saved = states.length;
+        const received = [];
+        ctx.eventSource.on(eventTypes.MESSAGE_RECEIVED, () => received.push(source.extra[REVISION]?.id));
+        // Overswipe keeps the previous extra until the host copies it into the new slot.
+        source.extra = source.swipe_info[3].extra;
+        for (const page of [4, 5]) {
+            source.swipe_id = source.swipes.length;
+            if (tt) await ctx.eventSource.emit(eventTypes.MESSAGE_SWIPED, 1);
+            await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+            assert.equal(source.extra[REVISION], undefined);
+            source.mes = page === 4 ? source.swipes[3] : source.swipes[2];
+            source.swipes.push(source.mes);
+            if (tt) source.swipe_info[page] = { extra: structuredClone(source.extra) };
+            await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 1, 'swipe');
+            await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+            source.swipe_info[page] = { extra: structuredClone(source.extra) };
+            assert.equal(ctx.getView().link, null);
+            assert.equal(ctx.getView().timing, undefined);
+        }
+        assert.deepEqual(received, [undefined, undefined]);
+        assert.deepEqual(ctx.getRevisionHistory().map(r => r.swipeId), [3]);
+        assert.deepEqual(source.swipe_info[3], fourth);
+        assert.equal(states.length, saved);
+        for (const page of [3, 2]) {
+            source.swipe_id = page;
+            source.mes = source.swipes[page];
+            source.extra = structuredClone(source.swipe_info[page].extra);
+            await ctx.eventSource.emit(eventTypes.MESSAGE_SWIPED, 1);
+            assert.equal(ctx.getView().link.target, page === 3 ? 2 : 3);
+        }
+    });
+}
+
+test('an inherited page 4 marker in an existing save never becomes the parent of a page 5 rewrite',
+    { timeout: 2500 }, async t => {
+    const { ctx, source, states } = await rewriteThirdPage(t);
+    const saved = states.length;
+    const fourth = structuredClone(source.swipe_info[3]);
+    source.swipe_id = 4;
+    source.mes = source.swipes[2]; // Same text as page 3, but an independent draft.
+    source.swipes.push(source.mes);
+    source.extra.foreign = { keep: true };
+    source.swipe_info.push({ extra: structuredClone(source.extra) });
+    assert.deepEqual(ctx.getRevisionHistory().map(r => r.swipeId), [3]);
+    assert.equal(ctx.getView().link, null);
+    await ctx.eventSource.emit(eventTypes.CHAT_LOADED);
+    assert.equal(states.length, saved);
+    assert.equal(source.extra[REVISION], undefined);
+    assert.equal(source.swipe_info[4].extra[REVISION], undefined);
+    assert.deepEqual(source.swipe_info[4].extra.foreign, { keep: true });
+    await ctx.onRewrite(ctx.getView().reply);
+    await finishRewrite(ctx);
+    assert.equal(source.swipe_id, 5);
+    assert.equal(source.extra[REVISION].sourceSwipe, 4);
+    assert.equal(source.extra[REVISION].originalSwipe, 4);
+    assert.equal(ctx.getView().link.target, 4);
+    assert.deepEqual(source.swipe_info[3], fourth);
+    assert.deepEqual(ctx.getRevisionHistory().map(r => r.swipeId), [5, 3]);
+});
+
+test('a late copy in a rendered swipe is cleared before other message listeners', async t => {
+    const { ctx, source } = makeHost();
+    ctx.extensionSettings.rewrite_writer.auto = false;
+    const received = [];
+    ctx.eventSource.on(eventTypes.MESSAGE_RECEIVED, () => received.push(source.extra[REVISION]?.id));
+    enable();
+    t.after(disable);
+    source.swipe_info[1] = source.swipe_info[0];
+    source.extra = source.swipe_info[1].extra;
+    await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 1, 'swipe');
+    assert.deepEqual(received, [undefined]);
+    assert.equal(source.swipe_info[1].extra[REVISION], undefined);
+    assert.equal(source.swipe_info[0].extra[REVISION].id, 'older');
+});
+
+test('a genuine rewrite moved left by host deletion survives, but a new swipe never inherits it', async t => {
+    const { ctx, source } = makeHost();
+    const moved = { id: 'rewrite-moved-1', rewrittenSwipe: 2, sourceSwipe: 0, originalSwipe: 0 };
+    source.extra[REVISION] = moved;
+    source.swipe_info[1].extra = structuredClone(source.extra);
+    enable();
+    t.after(disable);
+    await ctx.eventSource.emit(eventTypes.MESSAGE_SWIPED, 1);
+    assert.equal(source.extra[REVISION].id, moved.id);
+    source.swipe_id = 2;
+    await ctx.eventSource.emit(eventTypes.MESSAGE_SWIPED, 1);
+    assert.equal(source.extra[REVISION], undefined);
+    assert.deepEqual(source.swipe_info[1].extra[REVISION], moved);
+});
+
+test('a real second rewrite has its own ID and keeps the original chain', { timeout: 2500 }, async t => {
+    const { ctx, source } = await rewriteThirdPage(t);
+    const fourth = structuredClone(source.swipe_info[3]);
+    await ctx.onRewrite(ctx.getView().reply);
+    await finishRewrite(ctx);
+    assert.equal(source.swipe_id, 4);
+    assert.notEqual(source.extra[REVISION].id, fourth.extra[REVISION].id);
+    assert.equal(source.extra[REVISION].originalSwipe, 2);
+    assert.equal(source.extra[REVISION].sourceSwipe, 3);
+    assert.equal(source.extra[REVISION].rewrittenSwipe, 4);
+    assert.deepEqual(source.swipe_info[3], fourth);
+    assert.deepEqual(ctx.getRevisionHistory().map(r => r.swipeId), [4, 3]);
+});
+
+test('automatic rewrite of page 5 hands off only its own page 6 after saving', { timeout: 2500 }, async t => {
+    const { ctx, source, states } = await rewriteThirdPage(t);
+    const fourth = structuredClone(source.swipe_info[3]);
+    const handoffs = [];
+    ctx.eventSource.on('auto-rewrite-studio:rewrite-saved', ({ swipeId, revisionId }) => {
+        handoffs.push({ swipeId, revisionId, saved: states.at(-1).chat[1].extra[REVISION]?.id });
+    });
+    ctx.extensionSettings.rewrite_writer.auto = true;
+    source.swipe_id = 4;
+    await ctx.eventSource.emit(eventTypes.MESSAGE_SWIPED, 1);
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+    source.mes = '第五页初稿';
+    source.swipes.push(source.mes);
+    source.swipe_info.push({ extra: structuredClone(source.extra) });
+    await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 1, 'swipe');
+    assert.equal(globalThis[runtime].willAutoRewriteDraft(ctx.chat, 1, source), true);
+    await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+    await finishRewrite(ctx);
+    const result = source.extra[REVISION];
+    assert.deepEqual(handoffs, [{ swipeId: 5, revisionId: result.id, saved: result.id }]);
+    assert.notEqual(result.id, fourth.extra[REVISION].id);
+    assert.equal(result.originalSwipe, 4);
+    assert.deepEqual(source.swipe_info[3], fourth);
+    assert.equal(source.swipe_info[4].extra[REVISION], undefined);
+});
+
+test('unloaded or unconfirmed historical metadata is not erased', async t => {
+    const { ctx, source, states } = makeHost();
+    const copy = structuredClone(source.swipe_info[0].extra);
+    source.tt_swipe_cold = { record: 1 };
+    source.extra = copy;
+    source.swipe_info[1].extra = copy;
+    enable();
+    t.after(disable);
+    assert.equal(source.extra, copy);
+    delete source.tt_swipe_cold;
+    source.swipe_info[0].extra = {};
+    await ctx.eventSource.emit(eventTypes.CHAT_CHANGED);
+    assert.equal(source.extra, copy);
+    assert.equal(source.swipe_info[1].extra, copy);
+    assert.equal(ctx.getRevisionHistory().length, 0);
+    assert.equal(states.length, 0);
+});
 
 for (const tt of [true, false]) {
     test(`${tt ? 'TT' : 'ST'} manual cleanup removes only the selected middle page, including with identical text`,

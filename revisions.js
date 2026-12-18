@@ -9,12 +9,85 @@ export const TEMP = 'auto_rewrite_temporary';
 const RECEIPT = 'st.auto-rewrite.pending:';
 export const keyOf = ctx => `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
 
+// Native swipes append to the right. A host deletion can instead move a
+// genuine revision to the left without updating the stored page number.
+function pointsToEarlierPage(record, page) {
+    return Number.isInteger(record?.rewrittenSwipe) && record.rewrittenSwipe >= 0 && record.rewrittenSwipe < page;
+}
+
+export function revisionForSwipe(message, page = message?.swipe_id ?? 0) {
+    if (!message || (message.swipes?.length && page === message.swipes.length)) return null;
+    const saved = message.swipe_info?.[page]?.extra?.[REVISION];
+    if (saved && !pointsToEarlierPage(saved, page)) return saved;
+    const live = page === (message.swipe_id ?? 0) && message.extra?.[REVISION];
+    return live && !pointsToEarlierPage(live, page) ? live : null;
+}
+
+// ST/TT can reuse the previous extra before cloning it into a new swipe.
+// Only detach our marker, never mutate an extra shared with the original.
+export function clearInheritedRevisions(message, { history = false } = {}) {
+    if (!message || message.is_user || message.is_system || message.tt_swipe_cold
+        || !Array.isArray(message.swipes) || !message.swipes.length) return;
+    const current = message.swipe_id ?? 0;
+    const info = message.swipe_info;
+    const clean = (extra, page) => {
+        const record = extra?.[REVISION];
+        if (!record) return extra;
+        // A not-yet-created slot cannot own a revision. On existing pages
+        // require the same job ID on the recorded source of the copy.
+        const opening = !history && page === current && current === message.swipes.length;
+        const duplicate = pointsToEarlierPage(record, page) && record.id
+            && info?.[record.rewrittenSwipe]?.extra?.[REVISION]?.id === record.id;
+        if (!opening && !duplicate) return extra;
+        const copy = { ...extra };
+        delete copy[REVISION];
+        return copy;
+    };
+    const cleanPage = page => {
+        const item = info?.[page];
+        if (!item?.extra) return;
+        const extra = clean(item.extra, page);
+        if (extra !== item.extra) info[page] = { ...item, extra };
+    };
+    if (history && Array.isArray(info)) info.forEach((_, page) => cleanPage(page));
+    else cleanPage(current);
+    const live = clean(message.extra, current);
+    if (live !== message.extra) {
+        const saved = info?.[current]?.extra?.[REVISION];
+        if (saved && !pointsToEarlierPage(saved, current)) live[REVISION] = structuredClone(saved);
+        message.extra = live;
+    }
+}
+
 function fingerprint(text) {
     // Native swipe generation can temporarily expose an unfilled array slot.
     if (typeof text !== 'string') return null;
     let value = 2166136261;
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
     return `${text.length}:${value >>> 0}`;
+}
+
+// A rewrite is appended after its original. Prefer the recorded page when
+// multiple swipes have identical text. Only fall back to a unique older match.
+function originalPage(swipes, record, before) {
+    if (!record) return null;
+    const { originalSwipe: page, originalHash: hash } = record;
+    if (Number.isInteger(page) && page >= 0 && page < before
+        && (!hash || fingerprint(swipes[page]) === hash)) return page;
+    if (!hash) return null;
+    let match = null;
+    for (let i = 0; i < before; i++) {
+        if (fingerprint(swipes[i]) !== hash) continue;
+        if (match !== null) return null;
+        match = i;
+    }
+    return match;
+}
+
+export function originalForRewrite(message, sourceSwipe) {
+    const parent = revisionForSwipe(message, sourceSwipe);
+    const originalSwipe = originalPage(message.swipes, parent, sourceSwipe) ?? sourceSwipe;
+    return { originalSwipe, originalHash: fingerprint(message.swipes[originalSwipe]) };
 }
 
 export function remember(job) {
@@ -279,11 +352,8 @@ export async function collapse(job, result) {
     const final = { ...original, ...structuredClone(result), name: original.name, is_user: false, is_system: false };
     final.extra = structuredClone(result.extra ?? {});
     delete final.extra[TEMP];
-    const parent = original.extra?.[REVISION];
-    const inherited = parent?.originalHash ? original.swipes.findIndex(text => fingerprint(text) === parent.originalHash) : parent?.originalSwipe;
-    const originalSwipe = Number.isInteger(inherited) && inherited >= 0 && inherited < original.swipes.length ? inherited : sourceSwipe;
     const rewrittenSwipe = original.swipes.length;
-    final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]), sourceSwipe, rewrittenSwipe,
+    final.extra[REVISION] = { id: job.id, ...originalForRewrite(original, sourceSwipe), sourceSwipe, rewrittenSwipe,
         automatic: job.automatic, timing: { ...job.timing },
         pipelineMode: job.pipelineMode || 'unified',
         critique: job.critique || '',
@@ -390,16 +460,20 @@ export function versionLink(reply) {
     const current = message.swipe_id ?? 0;
     if (!Number.isInteger(current) || current < 0 || current >= message.swipes.length
         || typeof message.swipes[current] !== 'string') return null;
-    const record = message.extra?.[REVISION];
-    const originalSwipe = record?.originalHash ? message.swipes.findIndex(text => fingerprint(text) === record.originalHash) : record?.originalSwipe;
-    if (Number.isInteger(originalSwipe) && originalSwipe >= 0
-        && originalSwipe < message.swipes.length && originalSwipe !== current) {
+    const record = revisionForSwipe(message);
+    const originalSwipe = originalPage(message.swipes, record, current);
+    if (originalSwipe !== null) {
         return { target: originalSwipe, label: '查看原稿', original: false };
     }
-    for (let i = message.swipes.length - 1; i >= 0; i--) {
-        const item = message.swipe_info?.[i]?.extra?.[REVISION];
-        const sameOriginal = item?.originalHash ? item.originalHash === fingerprint(message.swipes[current]) : item?.originalSwipe === current;
-        if (i !== current && item && sameOriginal) return { target: i, label: '返回重写版', original: true };
+    let currentHash;
+    for (let i = message.swipes.length - 1; i > current; i--) {
+        const item = revisionForSwipe(message, i);
+        if (!item) continue;
+        if (item.originalHash) {
+            currentHash ??= fingerprint(message.swipes[current]);
+            if (item.originalHash !== currentHash) continue;
+        }
+        if (originalPage(message.swipes, item, i) === current) return { target: i, label: '返回重写版', original: true };
     }
     return null;
 }

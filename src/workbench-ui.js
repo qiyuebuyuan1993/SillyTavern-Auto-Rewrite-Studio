@@ -341,8 +341,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.3</strong> 修复重写后右翻生成新页时，新页沿用上一版重写标记的问题。翻回重写页仍可查看原稿。多页正文相同时，优先按记录的页码跳转。</p>
                 <p><strong>5.2.3-tt.2</strong> 手动重写成功后可单独选择删除本次原稿，默认保留。楼层下方的工具栏可整排隐藏。重写模型和对话补全预设支持下拉美化，模型仍可手填或用 API 管理器填入。</p>
-                <p><strong>5.2.3-tt.1</strong> 合入上游审校取消、防丢稿、故事神谕联动与重写规划显示修复；保留 TT 同楼保存、千千结让行和词汇映射预览交接。</p>
               </div>
             </details>
           </section>

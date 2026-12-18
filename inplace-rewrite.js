@@ -2,7 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
+import { REVISION, originalForRewrite, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
     rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 import { describeSavedFieldChanges } from './src/studio-diagnostics.js';
@@ -15,12 +15,6 @@ const info = message => ({ send_date: message.send_date, gen_started: message.ge
     gen_finished: message.gen_finished, extra: clone(message.extra ?? {}) });
 const usable = message => message && !message.is_user && !message.is_system
     && Boolean(message.mes?.trim()) && message.mes.trim() !== '...';
-const fingerprint = text => {
-    if (typeof text !== 'string') return null;
-    let value = 2166136261;
-    for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
-    return `${text.length}:${value >>> 0}`;
-};
 
 export const canRewriteInplace = () => getContext().mainApi === 'openai'
     && typeof getContext().setExtensionPrompt === 'function' && typeof getContext().swipe?.to === 'function';
@@ -316,11 +310,7 @@ export async function commitInplace(job, result) {
     final.extra = clone(result.extra ?? {});
     delete final.extra[TRANSACTION];
     delete final.extra.auto_rewrite_mvu;
-    const parent = original.extra?.[REVISION];
-    let originalSwipe = parent?.originalHash ? original.swipes.findIndex(text => fingerprint(text) === parent.originalHash)
-        : Number.isInteger(parent?.originalSwipe) ? parent.originalSwipe : job.attempt.swipeId;
-    if (originalSwipe < 0 || originalSwipe >= original.swipes.length) originalSwipe = job.attempt.swipeId;
-    final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]),
+    final.extra[REVISION] = { id: job.id, ...originalForRewrite(original, job.attempt.swipeId),
         sourceSwipe: job.attempt.swipeId, rewrittenSwipe: original.swipes.length,
         automatic: job.automatic, timing: { ...job.timing }, inplace: true,
         pipelineMode: job.pipelineMode || 'unified',

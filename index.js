@@ -14,7 +14,8 @@ import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuC
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace,
     waitForPendingTtSave } from './inplace-rewrite.js';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion,
+    ownsTail, rememberStoppedFallback, revisionForSwipe, clearInheritedRevisions } from './revisions.js';
 import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
 import {
     deleteCritiqueCache,
@@ -624,8 +625,7 @@ function getMultiVersionFloors() {
             swipes[currentSwipe] = msg.mes;
         }
         const versions = swipes.map((text, idx) => {
-            const infoExtra = msg.swipe_info?.[idx]?.extra?.[REVISION]
-                ?? (idx === currentSwipe ? msg.extra?.[REVISION] : null);
+            const infoExtra = revisionForSwipe(msg, idx);
             const isOriginal = !infoExtra;
             const modeLabel = !infoExtra
                 ? (idx === 0 ? '初稿' : `原稿 #${idx + 1}`)
@@ -711,7 +711,7 @@ function view() {
     const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
         ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled && running.stage !== 'critique' }
         : latestReply(ctx);
-    const saved = reply?.message.extra?.[REVISION];
+    const saved = revisionForSwipe(reply?.message);
     const blocker = rewriteBlocker(ctx);
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
@@ -918,10 +918,11 @@ async function jump(attempt, target) {
     finally { ui?.refresh(); }
 }
 
-function subscribe(type, handler) {
+function subscribe(type, handler, { first = false } = {}) {
     if (!type) return;
-    const ctx = getContext();
-    ctx.eventSource.on(type, handler);
+    const { eventSource } = getContext();
+    if (first && typeof eventSource.makeFirst === 'function') eventSource.makeFirst(type, handler);
+    else eventSource.on(type, handler);
     subscriptions.push([type, handler]);
 }
 
@@ -1128,7 +1129,7 @@ function isRewriteOutputPending(chat, messageIndex, message) {
     const ctx = getContext();
     if (ctx.chat !== chat || messageIndex !== chat.length - 1 || chat[messageIndex] !== message
         || !message || message.is_user || message.is_system) return false;
-    if (messageIndex === job.index && message.extra?.[REVISION]?.id === job.id) return true;
+    if (messageIndex === job.index && revisionForSwipe(message)?.id === job.id) return true;
     if (job.inplace) {
         const targetSwipe = messageIndex === job.index && message.swipe_id === job.targetSwipe;
         return ownsInplace(job) && ((job.awaitingNativeSwipe && targetSwipe)
@@ -1240,6 +1241,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
     }
 
+    clearInheritedRevisions(attempt.message, { history: true });
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
@@ -1781,6 +1783,16 @@ export function enable() {
     globalThis.autoRewriteStudioCaptureTtPrompt = captureTtRewritePrompt;
     const ctx = getContext();
     const { eventTypes: events } = ctx;
+    const cleanCurrentPage = id => clearInheritedRevisions(getContext().chat[Number(id)]);
+    const cleanLatestFloor = () => clearInheritedRevisions(getContext().chat.at(-1), { history: true });
+    // Clear a carried marker before other plugins inspect the generation.
+    // Some hosts populate swipe_info only after the message is received.
+    for (const type of new Set([events.MESSAGE_SWIPED, events.MESSAGE_RECEIVED, events.CHARACTER_MESSAGE_RENDERED])) {
+        subscribe(type, cleanCurrentPage, { first: true });
+    }
+    subscribe(events.CHAT_CHANGED, cleanLatestFloor, { first: true });
+    subscribe(events.CHAT_LOADED, cleanLatestFloor, { first: true });
+    cleanLatestFloor();
     if (globalThis.__TAURITAVERN__) {
         for (const [eventName, operation] of [
             [events.MESSAGE_SENT, 'message-sent'],
@@ -1925,6 +1937,7 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
+        if (type === 'swipe') clearInheritedRevisions(getContext().chat.at(-1));
         observeTtGeneration(type);
         storyOracleBridge?.ensureOrder(getContext());
         if (running && mvuBusy()) {
