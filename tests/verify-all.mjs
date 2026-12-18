@@ -1357,7 +1357,7 @@ test('P0-1 & P1-10: confirmCritique cancellation, orb pointercancel, IME Escape,
 });
 
 test('P0-2 & P1-2 & P1-3 & P1-4: inplace guards, quiet isolation, cleanup, and preset-routing external edit protection', () => {
-    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8').replaceAll('\r\n', '\n');
     const inpJs = fs.readFileSync(path.join(rootDir, 'inplace-rewrite.js'), 'utf8');
 
     // P0-2: immutable commitTarget snapshot & MESSAGE_EDITED/MESSAGE_SWIPED guards

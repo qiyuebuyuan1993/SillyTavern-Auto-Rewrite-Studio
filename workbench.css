@@ -785,6 +785,59 @@ svg {
   font-size: 12.5px;
 }
 
+/* A full-width select anchors the popup. The ID remains editable on the left. */
+.rw-route-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  position: relative;
+  border-radius: var(--rw-radius-sm);
+  color: var(--rw-ink-soft);
+}
+
+.rw-route-picker:focus-within {
+  box-shadow: 0 0 0 2px var(--rw-accent-soft);
+}
+
+.rw-route-picker::after {
+  content: '';
+  position: absolute;
+  right: 15px;
+  top: calc(50% - 5px);
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.rw-model-picker > .rw-input {
+  grid-area: 1 / 1;
+  z-index: 1;
+  min-width: 0;
+  border-radius: var(--rw-radius-sm) 0 0 var(--rw-radius-sm);
+  border-right: 0;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.rw-model-picker > span {
+  grid-area: 1 / 2;
+  align-self: center;
+  padding: 0 31px 0 12px;
+  border-left: 1px solid var(--rw-line-strong);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  position: relative;
+}
+
+.rw-route-picker:hover,
+.rw-route-picker:focus-within {
+  color: var(--rw-accent);
+}
+
 .rw-input-group {
   display: flex;
   gap: 6px;

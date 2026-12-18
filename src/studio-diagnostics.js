@@ -121,6 +121,8 @@ export function describeStudioConfig(settings) {
         pipeline: settings.pipelineMode === 'dual' ? 'dual' : 'unified',
         autoRewrite: Boolean(settings.auto),
         removeDraft: Boolean(settings.removeDraftAfterAutoRewrite),
+        removeManualDraft: Boolean(settings.removeDraftAfterManualRewrite),
+        showMessageBar: settings.ui?.showMessageBar !== false,
         rewriter: {
             route: present(settings.rewriterApiPresetId) ? 'plugin-preset' : present(settings.profileId) ? 'host-profile' : 'host',
             presetFound: Boolean(rewriter),

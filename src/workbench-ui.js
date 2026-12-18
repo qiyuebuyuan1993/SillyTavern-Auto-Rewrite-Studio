@@ -96,9 +96,17 @@ function makeSwitchRow(id, title, sub = '') {
       </label>`;
 }
 
-const draftRemovalSwitches = ['rw_easy_remove_auto_draft', 'rw_remove_auto_draft'];
-const makeDraftRemovalSwitch = id => makeSwitchRow(id, '自动重写成功后删除本轮初稿',
-    '重写稿保存后，只删除本轮新生成的初稿滑动页，保留原有版本。');
+const draftRemovalSwitches = [
+    ['remove_auto_draft', 'removeDraftAfterAutoRewrite', '自动重写成功后删除本轮初稿',
+        '只删除新生成的初稿，保留其他版本。'],
+    ['remove_manual_draft', 'removeDraftAfterManualRewrite', '手动重写成功后删除本轮初稿',
+        '只删除点击重写时选中的那一页。重写失败或中途停止时保留原稿。'],
+];
+function makeRewriteSwitches(prefix) {
+    return draftRemovalSwitches.map(([id, , title, sub]) => makeSwitchRow(prefix + id, title, sub)).join('')
+        + makeSwitchRow(prefix + 'show_message_bar', '显示楼层下方的重写工具栏',
+            '关闭后隐藏整排按钮，仍可从扩展菜单打开「正文重写工作台」。');
+}
 
 function guardEditableArrowKeys(root) {
     const isEditable = el => el instanceof HTMLInputElement
@@ -106,7 +114,14 @@ function guardEditableArrowKeys(root) {
         || el instanceof HTMLSelectElement
         || el?.isContentEditable;
     const stopNavKeys = e => {
+        // With appearance: base-select the open picker sends keys from an option.
+        if (e.target instanceof HTMLOptionElement && e.target.closest('.rw-route-select')) {
+            e.stopPropagation();
+            return;
+        }
         if (!isEditable(e.target)) return;
+        // Dropdown extensions also handle Enter on the document.
+        if (e.key === 'Enter' && e.target.matches('.rw-route-select')) return;
         if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) {
             e.stopPropagation();
         }
@@ -245,7 +260,7 @@ function renderWorkbenchMarkup() {
                     <span class="rw-easy-step-title"><span class="rw-easy-num">3</span>常用快捷开关</span>
                   </div>
                   ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
-                  ${makeDraftRemovalSwitch(draftRemovalSwitches[0])}
+                  ${makeRewriteSwitches('rw_easy_')}
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
                   <div id="rw_easy_so_wrap" style="display:none;">
                     ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
@@ -287,7 +302,7 @@ function renderWorkbenchMarkup() {
                 <button type="button" class="rw-btn" id="rw_ov_goto_lab_btn">打开提示词工坊</button>
               </div>
               <div class="rw-card-desc" id="rw_ov_status_line">状态：等待下一次生成</div>
-              ${makeDraftRemovalSwitch(draftRemovalSwitches[1])}
+              ${makeRewriteSwitches('rw_')}
               <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
@@ -326,8 +341,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.2</strong> 手动重写成功后可单独选择删除本次原稿，默认保留。楼层下方的工具栏可整排隐藏。重写模型和对话补全预设支持下拉美化，模型仍可手填或用 API 管理器填入。</p>
                 <p><strong>5.2.3-tt.1</strong> 合入上游审校取消、防丢稿、故事神谕联动与重写规划显示修复；保留 TT 同楼保存、千千结让行和词汇映射预览交接。</p>
-                <p><strong>5.2.1-tt.12</strong> TT 原生重写的消息角色顺序发生变化时，「状态诊断」会标出首个不同的位置、首稿与重写在该位置的角色，以及两次请求各自的消息数。新增字段只记录结构。</p>
               </div>
             </details>
           </section>
@@ -525,7 +540,11 @@ function renderWorkbenchMarkup() {
                 </div>
                 <div class="rw-field">
                   <label for="rw_rewriter_api_model">重写模型</label>
-                  <input type="text" id="rw_rewriter_api_model" name="model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="填写或选择模型 ID" />
+                  <div class="rw-route-picker rw-model-picker">
+                    <input type="text" id="rw_rewriter_api_model" name="model" class="rw-input rw-mono" autocomplete="off" placeholder="填写或选择模型 ID" />
+                    <slot name="rw_rewriter_api_model"></slot>
+                    <span aria-hidden="true">列表</span>
+                  </div>
                 </div>
               </div>
               <div class="rw-grid-2" id="rw_rewriter_connection_fields">
@@ -535,13 +554,16 @@ function renderWorkbenchMarkup() {
                 </div>
                 <div class="rw-field">
                   <label for="rw_rewriter_model">重写专用模型型号（留空沿用配置默认）</label>
-                  <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
+                  <div class="rw-route-picker rw-model-picker">
+                    <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" autocomplete="off" placeholder="留空沿用配置默认模型" />
+                    <slot name="rw_rewriter_model"></slot>
+                    <span aria-hidden="true">列表</span>
+                  </div>
                 </div>
               </div>
-              <datalist id="rw_rewriter_model_list"></datalist>
               <div class="rw-field">
-                <label for="rw_rewriter_preset">重写专用「对话补全预设」（留空沿用正文当前预设）</label>
-                <select id="rw_rewriter_preset" class="rw-select"></select>
+                <label id="rw_rewriter_preset_label">重写专用「对话补全预设」（留空沿用正文当前预设）</label>
+                <div class="rw-route-picker"><slot name="rw_rewriter_preset"></slot></div>
               </div>
               <div class="rw-pro-only">
                 ${makeSwitchRow('rw_rewriter_preset_prompts_only', '仅借用该预设的提示词与排序，保留当前正文采样参数', '默认关闭：重写时完整切换为所选对话补全预设（含提示词 + 温度 / Top P / Max Tokens 等），结束后无感自动还原；开启后：只换提示词与后处理，沿用主对话采样设置')}
@@ -1093,7 +1115,7 @@ export function createWorkbenchUI({
     let lastRenderedLibId = '';
     let libScopeFilter = null; // null => auto-follow current pipelineMode
 
-    const q = id => shadowRoot?.getElementById(id) ?? null;
+    const q = id => shadowRoot?.getElementById(id) ?? shadowRoot?.host.children.namedItem(id) ?? null;
 
     function isFocusedEditable(el) {
         if (!el) return false;
@@ -1169,6 +1191,7 @@ export function createWorkbenchUI({
 
     function switchTab(tab) {
         if (!TAB_META[tab]) tab = 'overview';
+        if (activeTab === 'models' && tab !== activeTab) dismissRouteDropdown();
         const exp = normalizeExperienceMode(getSettings().ui?.experienceMode);
         if (exp === 'easy' && ['promptlab', 'library', 'history'].includes(tab)) {
             tab = 'overview';
@@ -1226,7 +1249,30 @@ export function createWorkbenchUI({
         switchTab(activeTab);
     }
 
+    function dismissRouteDropdown() {
+        const host = shadowRoot?.host;
+        if (!host) return;
+        // A native picker can outlive a hidden overlay. Reattaching the same
+        // control closes it without losing its options, value or listeners.
+        const open = CSS.supports('selector(:open)') && host.querySelector('select.rw-route-select:open');
+        if (open) {
+            host.append(open);
+            return open;
+        }
+        // 千机伞 owns a document-level popup. Use its backdrop handler so it
+        // also removes its scroll listeners, and leave other plugins' menus alone.
+        const popup = document.getElementById('gr-global-dropdown-container');
+        const label = popup?.getAttribute('aria-label');
+        if (!label) return;
+        const owner = [...host.children].find(el =>
+            el.matches('select.rw-route-select') && el.getAttribute('aria-label') === label);
+        if (!owner) return;
+        popup.dispatchEvent(new MouseEvent('mousedown', { cancelable: true }));
+        if (!popup.isConnected) return owner;
+    }
+
     function closeWorkbench() {
+        dismissRouteDropdown();
         isOpen = false;
         shadowRoot?.host.removeAttribute('data-workbench-open');
         setDiagnosticsOpen(false);
@@ -1694,6 +1740,27 @@ export function createWorkbenchUI({
         }
     }
 
+    function renderRewriterModels(route, useApi) {
+        const list = q('rw_rewriter_model_list');
+        if (!list) return;
+        const slot = useApi ? 'rw_rewriter_api_model' : 'rw_rewriter_model';
+        if (list.slot !== slot) list.slot = slot;
+        const current = q(list.slot).value.trim();
+        const models = route.models || [];
+        const empty = useApi
+            ? (models.length || current ? '手动填写模型 ID' : '请点「刷新可用模型」或手填 ID')
+            : '沿用所选配置的默认模型';
+        const options = [`<option value="">${empty}</option>`];
+        if (current && !models.some(m => m.id === current)) {
+            options.push(`<option value="${escapeHtml(current)}">${escapeHtml(current)}</option>`);
+        }
+        for (const { id, label } of models) {
+            const text = label && label !== id ? `${label}（${id}）` : id;
+            options.push(`<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`);
+        }
+        setSelectOptionsIfChanged(list, options.join(''), current);
+    }
+
     function renderModelsTab() {
         const cfg = getSettings();
         const isDual = cfg.pipelineMode === 'dual';
@@ -1762,14 +1829,7 @@ export function createWorkbenchUI({
             setSelectOptionsIfChanged(rwProf, profHtml, cfg.profileId || '');
         }
         setVal('rw_rewriter_model', cfg.model || '');
-        const rwList = q('rw_rewriter_model_list');
-        if (rwList) {
-            const listHtml = (route.models || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join('');
-            if (rwList.dataset.optSig !== listHtml) {
-                rwList.innerHTML = listHtml;
-                rwList.dataset.optSig = listHtml;
-            }
-        }
+        renderRewriterModels(route, Boolean(apiPreset));
         const presetRoute = getPresetRouting?.() || { presets: [], currentPreset: '', selected: '', promptsOnly: false, missing: false, label: '沿用正文当前预设', error: '' };
         const rwPresetSel = q('rw_rewriter_preset');
         if (rwPresetSel) {
@@ -2492,7 +2552,9 @@ export function createWorkbenchUI({
                   <span class="rw-row">
                     <span class="rw-pill ${r.pipelineMode === 'dual' ? 'rw-pill-accent' : ''}">${r.pipelineMode === 'dual' ? '双模型审校' : '一体化'}</span>
                     <span class="rw-pill">耗时 ${escapeHtml(elapsed)}</span>
-                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${Number(r.floorIndex) || 0}" data-orig="${Number(r.originalSwipe) || 0}" data-target="${Number(r.swipeId) || 0}">对比此版</button>
+                    ${r.originalSwipe === null
+                        ? '<span class="rw-pill">原稿已删除</span>'
+                        : `<button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${Number(r.floorIndex) || 0}" data-orig="${Number(r.originalSwipe) || 0}" data-target="${Number(r.swipeId) || 0}">对比此版</button>`}
                   </span>
                 </summary>
                 <div class="rw-details-body">
@@ -2701,11 +2763,18 @@ export function createWorkbenchUI({
             sync();
             refresh();
         });
-        for (const id of draftRemovalSwitches) {
-            on(id, 'change', e => {
-                getSettings().removeDraftAfterAutoRewrite = e.target.checked;
+        for (const prefix of ['rw_easy_', 'rw_']) {
+            for (const [id, key] of draftRemovalSwitches) {
+                on(prefix + id, 'change', e => {
+                    getSettings()[key] = e.target.checked;
+                    saveSettings();
+                    syncEntryIndicators();
+                });
+            }
+            on(prefix + 'show_message_bar', 'change', e => {
+                getSettings().ui.showMessageBar = e.target.checked;
                 saveSettings();
-                syncEntryIndicators();
+                renderBar();
             });
         }
 
@@ -3013,7 +3082,12 @@ export function createWorkbenchUI({
 
         // Rewriter routing
         on('rw_rewriter_api_preset', 'change', e => {
-            onRoute({ rewriterApiPresetId: e.target.value });
+            const next = e.target.value;
+            // A beautifier can prevent the native blur. Commit the focused
+            // input to the old preset before rendering the newly chosen one.
+            const active = shadowRoot.activeElement;
+            if (active?.closest('#rw_rewriter_api_fields, #rw_rewriter_connection_fields')) active.blur();
+            onRoute({ rewriterApiPresetId: next });
             renderModelsTab();
             renderOverview();
         });
@@ -3056,6 +3130,14 @@ export function createWorkbenchUI({
             onRoute({ profileId: e.target.value });
             renderModelsTab();
         });
+        on('rw_rewriter_model_list', 'change', e => {
+            const list = e.currentTarget;
+            const input = q(list.slot);
+            input.value = list.value;
+            // Keep the existing per-route save paths, including API Manager's whole-form fill.
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            if (!list.value && list.slot === 'rw_rewriter_api_model') input.focus();
+        });
         on('rw_rewriter_model', 'input', e => {
             onRoute({ model: e.target.value.trim() });
             updateRewriterRouteHint();
@@ -3064,8 +3146,11 @@ export function createWorkbenchUI({
             const trimmed = e.target.value.trim();
             if (e.target.value !== trimmed) e.target.value = trimmed;
             onRoute({ model: trimmed });
-            updateRewriterRouteHint();
+            const route = getRouting();
+            renderRewriterModels(route, false);
+            updateRewriterRouteHint(route);
         });
+        on('rw_rewriter_preset_label', 'click', () => q('rw_rewriter_preset').focus());
         on('rw_rewriter_preset', 'change', e => {
             onPresetRoute?.({ rewriterPreset: e.target.value });
             updateRewriterRouteHint();
@@ -3512,6 +3597,21 @@ export function createWorkbenchUI({
         wrapper.innerHTML = renderWorkbenchMarkup();
         shadowRoot.appendChild(wrapper);
 
+        // Slotted native controls keep the actual <select> as event.target for
+        // document-level dropdown beautifiers. All API inputs stay in the shadow tree.
+        host.querySelectorAll(':scope > select.rw-route-select').forEach(el => el.remove());
+        for (const [id, slot, label] of [
+            ['rw_rewriter_model_list', 'rw_rewriter_api_model', '选择重写模型'],
+            ['rw_rewriter_preset', 'rw_rewriter_preset', '重写专用对话补全预设'],
+        ]) {
+            const select = document.createElement('select');
+            select.id = id;
+            select.slot = slot;
+            select.className = 'rw-route-select';
+            select.setAttribute('aria-label', label);
+            host.appendChild(select);
+        }
+
         const overlay = q('rw_overlay');
         if (overlay && !isOpen) {
             overlay.style.visibility = 'hidden';
@@ -3566,9 +3666,7 @@ export function createWorkbenchUI({
         if (show) applyOrbPosition();
     }
 
-    function syncEntryIndicators() {
-        const cfg = getSettings();
-        const v = getView();
+    function syncEntryIndicators(cfg = getSettings(), v = getView()) {
         const active = Boolean(cfg.auto);
         const topBtn = document.getElementById(TOPBAR_BTN_ID);
         if (topBtn) {
@@ -3585,9 +3683,13 @@ export function createWorkbenchUI({
         if (autoToggle) autoToggle.checked = active;
         const easyAutoToggle = q('rw_easy_auto_toggle');
         if (easyAutoToggle) easyAutoToggle.checked = active;
-        for (const id of draftRemovalSwitches) {
-            const toggle = q(id);
-            if (toggle) toggle.checked = cfg.removeDraftAfterAutoRewrite;
+        for (const prefix of ['rw_easy_', 'rw_']) {
+            for (const [id, key] of draftRemovalSwitches) {
+                const toggle = q(prefix + id);
+                if (toggle) toggle.checked = Boolean(cfg[key]);
+            }
+            const showBar = q(prefix + 'show_message_bar');
+            if (showBar) showBar.checked = cfg.ui.showMessageBar !== false;
         }
         const autoDot = q('rw_auto_dot');
         if (autoDot) autoDot.classList.toggle('is-on', active);
@@ -3930,10 +4032,12 @@ export function createWorkbenchUI({
     function renderBar() {
         if (disposed) return;
         const v = getView();
+        const cfg = getSettings();
         shown = v;
-        syncEntryIndicators();
+        syncEntryIndicators(cfg, v);
 
-        const host = v.reply && document.querySelector(`#chat > .mes[mesid="${v.reply.index}"]`);
+        const host = cfg.ui.showMessageBar !== false && v.reply
+            ? document.querySelector(`#chat > .mes[mesid="${v.reply.index}"]`) : null;
         const mountTarget = host?.querySelector('.mes_block') || host;
         if (bar?.parentElement && bar.parentElement !== mountTarget) bar.remove();
         if (!mountTarget) {
@@ -3941,6 +4045,8 @@ export function createWorkbenchUI({
             inlineNetworkLabel = null;
             clearInterval(clock);
             clock = null;
+            clearTimeout(poll);
+            poll = null;
             return;
         }
         if (!bar) bar = makeBar();
@@ -3985,7 +4091,7 @@ export function createWorkbenchUI({
         jumpBtn.disabled = !v.busy && !v.idle;
         jumpBtn.querySelector('span').textContent = v.busy ? '版本' : (v.link?.label ?? '查看原稿');
 
-        bar.querySelector('[data-auto]').checked = getSettings().auto;
+        bar.querySelector('[data-auto]').checked = cfg.auto;
 
         const quick = v.quick ?? { text: '', mode: 'append', open: false };
         const quickOpen = Boolean(quick.open) && !v.busy;
@@ -4176,6 +4282,11 @@ export function createWorkbenchUI({
             escHandler = e => {
                 if (e.isComposing || e.keyCode === 229) return;
                 if (e.key !== 'Escape') return;
+                const picker = isOpen && dismissRouteDropdown();
+                if (picker) {
+                    picker.focus({ preventScroll: true });
+                    return;
+                }
                 if (q('rw_dialog_host')?.children.length) {
                     q('rw_dialog_host')?.querySelector('.rw-dialog-close')?.click();
                 } else if (isOpen) {
@@ -4217,6 +4328,7 @@ export function createWorkbenchUI({
 
     function dispose() {
         disposed = true;
+        dismissRouteDropdown();
         diagnosticRead++;
         diagnosticText = '';
         cancelActiveDialog();

@@ -40,8 +40,11 @@ const stubs = new Map([
     ['/chats.js', 'export const hasPendingFileAttachment = () => false;'],
     ['/slash-commands.js', 'export const CONNECT_API_MAP = {};'],
     ['/regex/engine.js', 'export const getRegexedString = text => text; export const regex_placement = {};'],
-    ['/src/workbench-ui.js', `export const createWorkbenchUI = ({ readDiagnostics }) => {
+    ['/src/workbench-ui.js', `export const createWorkbenchUI = ({ readDiagnostics, onRewrite, getView, getRevisionHistory }) => {
         ${host}.readDiagnostics = readDiagnostics;
+        ${host}.onRewrite = onRewrite;
+        ${host}.getView = getView;
+        ${host}.getRevisionHistory = getRevisionHistory;
         return { install() {}, refresh() {}, sync() {}, dispose() {} };
     };`],
 ]);
@@ -61,7 +64,7 @@ globalThis.window = new EventTarget();
 globalThis.dispatchEvent = window.dispatchEvent.bind(window);
 globalThis.$ = () => ({ on() {}, off() {} });
 
-const { enable, disable } = await import('../index.js');
+const { enable, disable, normalizeSettings } = await import('../index.js');
 const { prepareInplace, commitInplace, restoreInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
 const { keyOf, REVISION } = await import('../revisions.js');
 const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
@@ -408,13 +411,152 @@ test('copies the stock TT queue, API timings and Knots stages together', async t
     assert.ok(partial.events.some(row => row.event === 'tt-save-queue' && row.runMs === 400));
 });
 
+test('existing settings keep the toolbar and do not opt in to manual deletion', () => {
+    const { settings } = normalizeSettings({ removeDraftAfterAutoRewrite: true });
+    assert.equal(settings.removeDraftAfterAutoRewrite, true);
+    assert.equal(settings.removeDraftAfterManualRewrite, false);
+    assert.equal(settings.ui.showMessageBar, true);
+    settings.ui.showMessageBar = false;
+    settings.removeDraftAfterManualRewrite = true;
+    assert.equal(normalizeSettings(settings).settings.ui.showMessageBar, false);
+    assert.equal(settings.removeDraftAfterManualRewrite, true);
+    assert.equal(normalizeSettings({ removeDraftAfterManualRewrite: 'false' }).settings.removeDraftAfterManualRewrite, false);
+});
+
+function setupRewrite(t, flags, { tt = true, stop = false } = {}) {
+    const host = makeHost({ tt });
+    const { ctx, source } = host;
+    Object.assign(ctx.extensionSettings.rewrite_writer, flags);
+    ctx.swipe = { async to(_event, _direction, { forceSwipeId }) {
+        source.swipe_id = forceSwipeId;
+        await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+        source.mes = '手动成稿';
+        source.swipes.push(source.mes);
+        source.swipe_info.push({ extra: {} });
+        if (stop) await ctx.eventSource.emit(eventTypes.GENERATION_STOPPED);
+    } };
+    enable();
+    t.after(disable);
+    return host;
+}
+
+async function finishRewrite(ctx) {
+    while (globalThis[runtime].hasRewriteWork(ctx.chat)) await new Promise(setImmediate);
+}
+
+for (const tt of [true, false]) {
+    test(`${tt ? 'TT' : 'ST'} manual cleanup removes only the selected middle page, including with identical text`,
+        { timeout: 2500 }, async t => {
+        const { ctx, source, states, emitted } = setupRewrite(t, {
+            auto: false, removeDraftAfterManualRewrite: true, removeDraftAfterAutoRewrite: false,
+        }, { tt });
+        source.swipes[0] = source.mes;
+        source.swipes.push('后续版本');
+        source.swipe_info.push({ extra: { keep: true } });
+        source.variables = [{ mark: 0 }, { mark: 1 }, { mark: 2 }];
+        await ctx.onRewrite(ctx.getView().reply);
+        await finishRewrite(ctx);
+        assert.deepEqual(source.swipes, ['本轮首稿', '后续版本', '手动成稿']);
+        assert.equal(source.swipe_info[0].extra[REVISION].id, 'older');
+        assert.equal(source.swipe_info[1].extra.keep, true);
+        assert.deepEqual(source.variables.slice(0, 2), [{ mark: 0 }, { mark: 2 }]);
+        assert.equal(source.extra[REVISION].automatic, false);
+        assert.equal(source.extra[REVISION].sourceSwipe, null);
+        assert.equal(ctx.getRevisionHistory()[0].originalSwipe, null);
+        assert.equal(ctx.getRevisionHistory()[0].sourceSwipe, null);
+        assert.equal(source.swipe_id, 2);
+        assert.deepEqual(states.at(-1).chat[1].swipes, source.swipes);
+        assert.deepEqual(emitted.filter(([name]) => name === eventTypes.MESSAGE_SWIPE_DELETED),
+            [[eventTypes.MESSAGE_SWIPE_DELETED, { messageId: 1, swipeId: 1, newSwipeId: 2 }]]);
+    });
+}
+
+test('manual rewrite of a single reply without a swipe array keeps the saved result at index zero',
+    { timeout: 2500 }, async t => {
+    const { ctx, source } = setupRewrite(t, { removeDraftAfterManualRewrite: true });
+    delete source.swipes;
+    delete source.swipe_info;
+    delete source.swipe_id;
+    await ctx.onRewrite();
+    await finishRewrite(ctx);
+    assert.deepEqual(source.swipes, ['手动成稿']);
+    assert.equal(source.swipe_id, 0);
+    assert.equal(ctx.getView().link, null);
+});
+
+for (const stop of [false, true]) {
+    test(stop ? 'stopping a manual rewrite retains the source' : 'automatic deletion never opts in a manual rewrite',
+        { timeout: 2500 }, async t => {
+        const { ctx, source, emitted } = setupRewrite(t, {
+            removeDraftAfterAutoRewrite: true, removeDraftAfterManualRewrite: stop,
+        }, { stop });
+        await ctx.onRewrite();
+        await finishRewrite(ctx);
+        assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', '手动成稿']);
+        assert.equal(source.extra[REVISION].stopped, stop);
+        assert.equal(ctx.getRevisionHistory()[0].originalSwipe, 1);
+        assert.ok(!emitted.some(([name]) => name === eventTypes.MESSAGE_SWIPE_DELETED));
+    });
+}
+
+test('failed manual TT save restores the selected draft without notifying deletion', { timeout: 2500 }, async t => {
+    const { ctx, source, emitted } = setupRewrite(t, { removeDraftAfterManualRewrite: true });
+    const error = new Error('manual write rejected');
+    const log = t.mock.method(console, 'error', () => {});
+    const save = ctx.saveChat.bind(ctx);
+    ctx.saveChat = async () => {
+        if (!source.swipes.includes('本轮首稿')) throw error;
+        await save();
+    };
+    await ctx.onRewrite();
+    await finishRewrite(ctx);
+    assert.equal(log.mock.callCount(), 1);
+    assert.equal(log.mock.calls[0].arguments[1], error);
+    assert.deepEqual(source.swipes.slice(0, 2), ['既有成稿', '本轮首稿']);
+    assert.ok(!emitted.some(([name]) => name === eventTypes.MESSAGE_SWIPE_DELETED));
+});
+
+for (const remove of [false, true]) {
+    test(remove ? 'automatic cleanup still removes new drafts with manual cleanup off'
+        : 'manual cleanup never authorizes automatic draft removal', { timeout: 2500 }, async t => {
+        const { ctx, source } = setupRewrite(t, {
+            auto: true, removeDraftAfterAutoRewrite: remove, removeDraftAfterManualRewrite: !remove,
+        });
+        source.swipe_id = source.swipes.length;
+        await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+        source.mes = '新首稿';
+        source.swipes.push(source.mes);
+        source.swipe_info.push({ extra: {} });
+        await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+        await finishRewrite(ctx);
+        assert.equal(source.extra[REVISION].automatic, true);
+        assert.deepEqual(source.swipes, remove ? ['既有成稿', '本轮首稿', '手动成稿']
+            : ['既有成稿', '本轮首稿', '新首稿', '手动成稿']);
+    });
+}
+
+test('manual rewrite cannot follow a swipe while waiting for an earlier save', async t => {
+    const { ctx, source, states } = setupRewrite(t, { removeDraftAfterManualRewrite: true });
+    setFixtureSaving(true);
+    const clicked = ctx.getView().reply;
+    const waiting = ctx.onRewrite(clicked);
+    source.swipe_id = 0;
+    source.mes = source.swipes[0];
+    setFixtureSaving(false);
+    await waiting;
+    await ctx.onRewrite(clicked);
+    assert.equal(globalThis[runtime].hasRewriteWork(ctx.chat), false);
+    assert.equal(states.length, 0);
+    assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿']);
+});
+
 async function prepareJob(options) {
     const fixture = makeHost(options);
     const { ctx, source, states } = fixture;
     const job = {
         id: 'rewrite-test-result', index: 1, source, original: structuredClone(source),
         key: keyOf(ctx), prefix: [ctx.chat[0]], attempt: { swipeId: 1, text: source.mes },
-        draftCleanupRequested: true, removeDraftAfterAutoRewrite: true, automatic: true,
+        draftCleanupRequested: true, removeSourceDraft: true, automatic: true,
         steps: [], recordSaveStep(step) { this.steps.push(step); },
         recordSavePlan(reason) { this.savePlan = reason; },
         recordSaveChanges(changes) { this.saveChanges = changes; },

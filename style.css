@@ -4,6 +4,95 @@ body:has(> #starw-workbench-host[data-workbench-open]) #toast-container {
   z-index: 2000080 !important;
 }
 
+/* Only these two workbench selects are slotted into the host for dropdown extensions. */
+#starw-workbench-host > .rw-route-select {
+  grid-area: 1 / 1 / 2 / -1;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 38px 8px 12px;
+  appearance: none;
+  outline: none;
+  border: 1px solid var(--rw-line-strong);
+  border-radius: var(--rw-radius-sm);
+  background: var(--rw-bg);
+  color: var(--rw-ink);
+  font: 13.5px/1.55 var(--rw-font-sans);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+#starw-workbench-host > #rw_rewriter_model_list {
+  color: transparent;
+  font-size: 12.5px;
+}
+
+#starw-workbench-host > .rw-route-select:is(:hover, :focus) {
+  border-color: var(--rw-accent);
+}
+
+#starw-workbench-host > .rw-route-select option {
+  background: var(--rw-surface);
+  color: var(--rw-ink);
+}
+
+/* Keep the menu themed even without a third-party picker on recent WebViews. */
+@supports (appearance: base-select) {
+  #starw-workbench-host > .rw-route-select,
+  #starw-workbench-host > .rw-route-select::picker(select) {
+    appearance: base-select;
+  }
+
+  #starw-workbench-host > .rw-route-select::picker-icon {
+    display: none;
+  }
+
+  #starw-workbench-host > .rw-route-select::picker(select) {
+    width: anchor-size(width);
+    max-width: calc(100vw - 20px);
+    max-height: min(340px, 42dvh);
+    margin-block: 4px;
+    padding: 5px;
+    background: var(--rw-surface);
+    color: var(--rw-ink);
+    border: 1px solid var(--rw-line-strong);
+    border-radius: var(--rw-radius);
+    box-shadow: var(--rw-shadow);
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  #starw-workbench-host > .rw-route-select option {
+    padding: 9px 12px;
+    border-radius: var(--rw-radius-sm);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  #starw-workbench-host > .rw-route-select option:is(:hover, :focus-visible) {
+    background: var(--rw-surface-2);
+  }
+
+  #starw-workbench-host > .rw-route-select option:checked {
+    color: var(--rw-accent);
+    background: var(--rw-accent-soft);
+    font-weight: 600;
+  }
+}
+
+@media (max-width: 820px), (max-height: 540px) {
+  #starw-workbench-host > .rw-route-select,
+  #starw-workbench-host > #rw_rewriter_model_list {
+    padding-block: 9px;
+    font-size: 16px;
+  }
+}
+
 #top-settings-holder #starw-topbar-button .drawer-toggle {
   cursor: pointer;
   touch-action: manipulation;

@@ -149,6 +149,7 @@ export function normalizeSettings(raw) {
 
     if (typeof target.auto !== 'boolean') { target.auto = false; changed = true; }
     if (typeof target.removeDraftAfterAutoRewrite !== 'boolean') { target.removeDraftAfterAutoRewrite = false; changed = true; }
+    if (typeof target.removeDraftAfterManualRewrite !== 'boolean') { target.removeDraftAfterManualRewrite = false; changed = true; }
     if (typeof target.feedback !== 'string' || !target.feedback.trim()) {
         target.feedback = DEFAULT_FEEDBACK;
         changed = true;
@@ -257,6 +258,7 @@ export function normalizeSettings(raw) {
         experienceMode: 'pro',
         showTopbarButton: false,
         showFloatingOrb: true,
+        showMessageBar: true,
         orbPos: null,
         orbPosMobile: null,
         autoCheckUpdate: true,
@@ -673,8 +675,9 @@ function getRevisionHistory() {
                 automatic: Boolean(v.revision.automatic),
                 stopped: Boolean(v.revision.stopped),
                 timing: v.revision.timing || null,
-                sourceSwipe: Number(v.revision.sourceSwipe) || 0,
-                originalSwipe: Number(v.revision.originalSwipe) || 0,
+                // Deletion explicitly clears these indices. Page zero may be unrelated.
+                sourceSwipe: v.revision.sourceSwipe === null ? null : Number(v.revision.sourceSwipe) || 0,
+                originalSwipe: v.revision.originalSwipe === null ? null : Number(v.revision.originalSwipe) || 0,
                 preview: v.text.replace(/\s+/g, ' ').slice(0, 120),
             });
         }
@@ -775,13 +778,13 @@ let manualWait = null;
 async function manualRewrite(attempt, options = {}) {
     if (!installed || running) return;
     const ctx = getContext();
-    let reply = latestReply(ctx);
+    const reply = latestReply(ctx);
     if (!reply) {
         globalThis.toastr?.info('当前单人聊天暂无可重写的最新回复。');
         ui?.refresh();
         return;
     }
-    if (attempt && (attempt.key !== reply.key || attempt.index !== reply.index)) {
+    if (attempt && !matches(attempt, ctx)) {
         ui?.refresh();
         return;
     }
@@ -804,9 +807,8 @@ async function manualRewrite(attempt, options = {}) {
             await new Promise(resolve => setTimeout(resolve, 100));
             if (!installed || running || waitId !== manualWaitId) return;
             const nextCtx = getContext();
-            const nextReply = latestReply(nextCtx);
-            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index || composerBusy()) return;
-            reply = nextReply;
+            // A manual action belongs to the exact page clicked, even across a pending save.
+            if (!matches(reply, nextCtx) || composerBusy()) return;
             blocker = rewriteBlocker(nextCtx);
         }
     } finally {
@@ -1244,7 +1246,13 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     const turnUserIndex = findTurnUserInput(ctx.chat, attempt.index).index;
     const turnUser = ctx.chat[turnUserIndex];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
-    const draftCleanupRequested = Boolean(cfg.removeDraftAfterAutoRewrite && automatic);
+    const draftCleanupRequested = automatic ? cfg.removeDraftAfterAutoRewrite : cfg.removeDraftAfterManualRewrite;
+    // Automatic rewrites need a new generation. For manual rewrites the user
+    // selected a specific page, already checked by matches() after hydration.
+    const { message, swipeId, text } = attempt;
+    const draftProven = automatic ? attempt.removableDraft === true
+        : !message.tt_swipe_cold && Number.isInteger(swipeId) && swipeId >= 0
+            && (message.swipes?.length ? message.swipes[swipeId] === text : swipeId === 0);
     const sourceCycle = automatic && cycle && cycle.id === attempt.cycleId ? cycle : null;
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
@@ -1259,7 +1267,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         generating: false,
         automatic,
         draftCleanupRequested,
-        removeDraftAfterAutoRewrite: draftCleanupRequested && attempt.removableDraft === true,
+        removeSourceDraft: draftCleanupRequested && draftProven,
         pipelineMode: isDual ? 'dual' : 'unified',
         stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
         reusedCritique: reuseRequested,
@@ -1294,7 +1302,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     running = job;
     notifyRewriteActivity();
     diagnostics.record('rewrite-started', { floor: job.index, sourcePage: attempt.swipeId + 1, automatic,
-        stage: job.stage, draftCleanupRequested, draftProven: attempt.removableDraft === true });
+        stage: job.stage, draftCleanupRequested, draftProven });
 
     try {
         let finalFeedbackToRewriter = feedback;
@@ -1583,13 +1591,14 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                 currentQuick.open = false;
             }
         }
-        setStatus(job.stopRequested
+        const completionStatus = job.stopRequested
             ? '已停止，当前重写稿已保留，原稿仍在上一版'
             : job.draftRemoved ? '重写已完成，已删除本轮初稿'
             : job.draftRemovalFailed ? '重写已保存，初稿删除未保存，已保留初稿'
             : (isDual
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
-                : '重写已完成，原稿已保存为上一版'));
+                : '重写已完成，原稿已保存为上一版');
+        setStatus(completionStatus);
         if (job.mvuDeferred && !job.stopRequested && !job.cancelled) {
             setStatus(cfg.deferDatabaseUpdate ? '重写已完成，正在触发 MVU 额外模型解析与数据库更新…' : '重写已完成，正在触发 MVU 额外模型解析…');
             setTimeout(() => {
@@ -1600,7 +1609,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                     if (res.triggered) {
                         if (!cfg.deferDatabaseUpdate) setStatus('重写已完成，已触发 MVU 额外模型解析');
                     } else {
-                        setStatus('重写已完成，原稿已保存为上一版');
+                        setStatus(completionStatus);
                         globalThis.toastr?.info(`重写稿已保留；未能自动触发 MVU 额外模型解析（${res.reason}），请手动点击 MVU 按钮解析。`, '墨韵审校');
                     }
                 }).catch(err => {
@@ -1622,7 +1631,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                     if (res.triggered) {
                         setStatus(job.mvuDeferred ? '重写已完成，已触发 MVU 解析与数据库更新' : '重写已完成，已触发数据库增量更新');
                     } else {
-                        setStatus('重写已完成，原稿已保存为上一版');
+                        setStatus(completionStatus);
                         globalThis.toastr?.info(`重写稿已保留；未能自动触发数据库更新（${res.reason}）。`, '墨韵审校');
                     }
                 }).catch(err => {

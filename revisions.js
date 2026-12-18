@@ -169,7 +169,7 @@ export function prepareDraftRemoval(job, message, draftInfo) {
     const text = message.mes?.trim();
     // Only remove the exact draft slot assembled in this transaction, even when
     // another version has identical text.
-    if (!job.removeDraftAfterAutoRewrite) {
+    if (!job.removeSourceDraft) {
         job.draftCleanupResult = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
         return null;
     }

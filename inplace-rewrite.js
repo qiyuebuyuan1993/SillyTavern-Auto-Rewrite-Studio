@@ -252,7 +252,7 @@ function supportsCombinedTtSave() {
 }
 
 export async function waitForPendingTtSave(job) {
-    if (!supportsCombinedTtSave() || !job.removeDraftAfterAutoRewrite || job.stopRequested || job.cancelled
+    if (!supportsCombinedTtSave() || !job.removeSourceDraft || job.stopRequested || job.cancelled
         || !core.isChatSaving || typeof core.enqueueChatSave !== 'function') return;
     const startedAt = performance.now();
     // Wait behind earlier saves without holding the host queue while saving ourselves.
@@ -358,7 +358,7 @@ export async function commitInplace(job, result) {
     // in that transaction and save again only if the notification hooks changed it.
     let removal = null;
     let saveReason = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
-    if (job.removeDraftAfterAutoRewrite) {
+    if (job.removeSourceDraft) {
         if (!supportsCombinedTtSave()) saveReason = 'host-save-api-unavailable';
         else if (core.isChatSaving) saveReason = 'tt-save-queue-busy';
         else {
