@@ -10,7 +10,11 @@ const stubs = new Map([
         export const setFixtureSaving = value => { isChatSaving = value; };
         export const extension_prompt_types = { IN_CHAT: 1 };
         export const extension_prompt_roles = { USER: 1, ASSISTANT: 2 };
-        export const finalizeMessageContent = async () => {};
+        export let finalizeMessageContent;
+        export const setFixtureFinalizer = available => {
+            finalizeMessageContent = available ? async index => ${host}.finalizeMessageContent?.(index) : undefined;
+        };
+        export const redisplayChat = async opts => ${host}.redisplayChat?.(opts);
         export const enqueueChatSave = task => ${host}.enqueueChatSave(task);
         export const waitForGenerationIdle = () => ${host}.waitForGenerationIdle();
         export const hydrateChatMessageSwipes = index => ${host}.hydrateChatMessageSwipes(index);
@@ -69,8 +73,8 @@ globalThis.$ = () => ({ on() {}, off() {} });
 
 const { enable, disable, normalizeSettings } = await import('../index.js');
 const { prepareInplace, commitInplace, restoreInplace, waitForPendingTtSave } = await import('../inplace-rewrite.js');
-const { keyOf, REVISION } = await import('../revisions.js');
-const { setFixtureSaving, setFixtureMetadataReader } = await import('./fixture-host/script.js');
+const { keyOf, REVISION, TEMP, restore } = await import('../revisions.js');
+const { setFixtureSaving, setFixtureMetadataReader, setFixtureFinalizer } = await import('./fixture-host/script.js');
 const { CHAT_MESSAGE_ID, promptManager } = await import('./fixture-host/openai.js');
 const { buildTtRewriteTask, createEntryFromTemplate, inspectTtSkipCotInstruction } = await import('../src/rewriter-prompt.js');
 const { compareTtRequestStructure, readTtRequestStructure } = await import('../src/studio-diagnostics.js');
@@ -110,6 +114,7 @@ function makeHost({ tt = true, saving = false, metadataReader = true } = {}) {
     globalThis[Symbol.for('studio.tt.test.host')] = ctx;
     globalThis.__TAURITAVERN__ = tt ? {} : undefined;
     setFixtureSaving(saving);
+    setFixtureFinalizer(tt);
     setFixtureMetadataReader(metadataReader);
     return { ctx, source, states, emitted };
 }
@@ -883,6 +888,28 @@ for (const tt of [true, false]) {
     });
 }
 
+test('a restored backup retains the original display text separately from raw fenced code', async t => {
+    const { ctx, source, states, emitted } = setupRewrite(t, { removeDraftAfterManualRewrite: true },
+        { reply: () => '新稿保留正常的独立正文，不借用原稿显示内容。' });
+    const raw = '```html\n<div>原始内容</div>\n```';
+    const display = '<div>酒馆显示内容</div>';
+    source.mes = source.swipes[1] = raw;
+    source.extra = { display_text: display, unrelated: true };
+    await ctx.onRewrite();
+    await finishRewrite(ctx);
+    assert.equal(source.swipes.length, 2);
+    ctx.chat = JSON.parse(JSON.stringify(states.at(-1).chat));
+    const current = ctx.chat[1];
+    const count = emitted.length;
+    assert.equal(await ctx.onRestoreDraft(ctx.getView().deletedDraft), true);
+    assert.equal(emitted.length, count, 'an inactive page must not trigger a swipe on the current reply');
+    const restored = JSON.parse(JSON.stringify(states.at(-1).chat[1]));
+    assert.equal(restored.swipes.at(-1), raw);
+    assert.deepEqual(restored.swipe_info.at(-1).extra, { display_text: display });
+    assert.equal(current.swipe_id, 1);
+    assert.notEqual(current.mes, raw);
+});
+
 test('restore is exclusive, rolls back on save failure and permits a retry', async t => {
     const { ctx, source } = setupRewrite(t, { removeDraftAfterManualRewrite: true });
     await ctx.onRewrite();
@@ -1175,6 +1202,66 @@ test('TT rejects a stale target swipe without saving over another page', async (
     assert.equal(states.length, 0);
     assert.equal(source.swipe_id, 0);
     assert.equal(source.mes, selected);
+});
+
+for (const tt of [true, false]) {
+    test((tt ? 'TT' : 'ST') + ' error rollback renders before notifying swipe beautifiers', async t => {
+        const { ctx, source, states, emitted } = setupRewrite(t, { removeDraftAfterManualRewrite: true },
+            { tt, reply: () => '[API Error]\nNo available channel' });
+        t.mock.method(console, 'error', () => {});
+        const raw = '```html\n<div>原稿</div>\n```';
+        source.mes = source.swipes[1] = raw;
+        const trace = [];
+        ctx.addOneMessage = (message, options) => trace.push(['draw', message.mes, options.forceId]);
+        ctx.finalizeMessageContent = async index => {
+            await new Promise(setImmediate);
+            trace.push(['ready', index]);
+        };
+        ctx.eventSource.on(eventTypes.MESSAGE_SWIPED, index => trace.push(['swipe', index, ctx.chat[index].mes]));
+        await ctx.onRewrite();
+        await finishRewrite(ctx);
+        assert.deepEqual(trace, [['draw', raw, 1], ...(tt ? [['ready', 1]] : []), ['swipe', 1, raw]]);
+        assert.equal(states.at(-1).chat[1].mes, raw);
+        assert.equal(emitted.filter(([type]) => type === eventTypes.MESSAGE_RECEIVED).length, 1);
+        assert.ok(!emitted.some(([name]) => ['auto-rewrite-studio:rewrite-saved', eventTypes.CHARACTER_MESSAGE_RENDERED].includes(name)));
+    });
+}
+
+test('rollback never sends the swipe event to a replacement page during asynchronous formatting', async () => {
+    const { ctx, source, job, emitted } = await prepareJob();
+    ctx.finalizeMessageContent = async () => {
+        source.swipe_id = 0;
+        source.mes = source.swipes[0];
+    };
+    await restoreInplace(job);
+    assert.equal(source.swipe_id, 0);
+    assert.ok(!emitted.some(([name]) => name === eventTypes.MESSAGE_SWIPED));
+});
+
+test('a failed feedback turn also completes native display preparation for the restored floor', async t => {
+    const { ctx, source } = makeHost();
+    const feedback = { is_user: true, extra: { [TEMP]: { id: 'feedback' } } };
+    ctx.chat.push(feedback);
+    const trace = [];
+    globalThis.requestAnimationFrame = callback => callback();
+    t.after(() => { delete globalThis.requestAnimationFrame; });
+    ctx.redisplayChat = ({ startIndex }) => trace.push(['redraw', startIndex]);
+    ctx.finalizeMessageContent = index => trace.push(['ready', index]);
+    ctx.eventSource.on(eventTypes.MESSAGE_SWIPED, index => trace.push(['swipe', index]));
+    await restore({ id: 'feedback', key: keyOf(ctx), index: 1, prefix: [ctx.chat[0]],
+        source, feedback, attempt: { text: source.mes, swipeId: 1 } });
+    assert.deepEqual(trace, [['redraw', 1], ['ready', 1], ['swipe', 1]]);
+});
+
+test('a failed display hook cannot prevent saving a rollback', async () => {
+    const { ctx, source, job, states } = await prepareJob();
+    source.swipe_id = 2;
+    source.mes = '报错页';
+    source.swipes.push(source.mes);
+    ctx.eventSource.on(eventTypes.MESSAGE_SWIPED, () => { throw new Error('display failed'); });
+    await assert.rejects(restoreInplace(job), /display failed/);
+    assert.equal(states.at(-1).chat[1].mes, job.original.mes);
+    assert.deepEqual(states.at(-1).chat[1].swipes, job.original.swipes);
 });
 
 test('TT cancelled restore never undoes a host edit or selected page', async () => {

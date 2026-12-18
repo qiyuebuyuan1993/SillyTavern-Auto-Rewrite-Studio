@@ -1,5 +1,12 @@
 # SillyTavern Auto Rewrite Studio（正文重写 · 审校工作台）
 
+## TT 联用维护版 5.2.3-tt.6 更新公告（2026-12-18）
+
+本版在 [Studio 5.2.3](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio) 基础上修改，沿用 [AGPL-3.0](LICENSE)。
+
+- 修复重写失败或中断后回到原稿时，部分美化内容直接显示为代码块的问题。Studio 会等酒馆排版完成，再通知监听翻页的插件处理当前页。
+- 手动恢复初稿仍会在楼层末尾追加一页。新版备份会同时保留原始正文和酒馆已有的显示文本，翻到该页时由酒馆正常渲染。旧备份中未保存的显示文本无法补回。
+
 ## TT 联用维护版 5.2.3-tt.5 更新公告（2026-12-18）
 
 本版在 [Studio 5.2.3](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio) 基础上修改，沿用 [AGPL-3.0](LICENSE)。

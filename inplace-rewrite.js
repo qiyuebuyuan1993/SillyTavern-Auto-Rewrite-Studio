@@ -3,7 +3,7 @@ import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { REVISION, originalForRewrite, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
-    rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
+    rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval, finishRestoredSwipe } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
 import { describeSavedFieldChanges } from './src/studio-diagnostics.js';
 import { buildTtRewriteTask } from './src/rewriter-prompt.js';
@@ -458,8 +458,12 @@ export async function restoreInplace(job) {
     Object.assign(job.source, original);
     if (owned && !job.recovering) ctx.chat.splice(job.index + 1);
     job.settled = true;
-    ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
-    await ctx.saveChat();
+    // Persist the rollback even if a third-party display listener fails.
+    try {
+        await ctx.saveChat();
+    } finally {
+        await finishRestoredSwipe(job, true);
+    }
     return owned;
 }
 

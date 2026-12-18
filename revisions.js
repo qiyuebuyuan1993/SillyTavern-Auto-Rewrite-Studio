@@ -222,6 +222,26 @@ function info(message) {
         extra: structuredClone(message.extra ?? {}) };
 }
 
+// Follow the native existing-swipe path. TT can still be preparing the visible
+// content after addOneMessage. Notify swipe listeners only for that same page.
+export async function finishRestoredSwipe(job, draw = false) {
+    const { key, index, source } = job;
+    const page = job.original?.swipe_id ?? job.attempt?.swipeId ?? 0;
+    const text = job.original?.mes ?? job.attempt?.text;
+    const current = () => {
+        const ctx = getContext();
+        return keyOf(ctx) === key && ctx.chat[index] === source
+            && (source.swipe_id ?? 0) === page && source.mes === text;
+    };
+    if (!current()) return;
+    const ctx = getContext();
+    if (draw) ctx.addOneMessage(source, { type: 'swipe', forceId: index, scroll: false });
+    await core.finalizeMessageContent?.(index);
+    if (current() && ctx.eventTypes.MESSAGE_SWIPED) {
+        await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, index);
+    }
+}
+
 function shiftRevision(extra, removed, removedHash) {
     const record = extra?.[REVISION];
     const indices = ['originalSwipe', 'sourceSwipe', 'rewrittenSwipe'];
@@ -280,6 +300,11 @@ export function prepareDraftRemoval(job, message, draftInfo) {
         info: { send_date: draftInfo.send_date, gen_started: draftInfo.gen_started, gen_finished: draftInfo.gen_finished,
             extra: { api: draftInfo.extra?.api, model: draftInfo.extra?.model } },
     };
+    // The host formats display_text in preference to mes. Keep the input to
+    // that formatter, never rendered HTML, tool state or a revision marker.
+    if (typeof draftInfo.extra?.display_text === 'string') {
+        backup.info.extra.display_text = draftInfo.extra.display_text;
+    }
     const removedHash = fingerprint(job.attempt.text);
     const swipes = [...previous.swipes];
     const swipeInfo = [...previous.swipe_info];
@@ -478,6 +503,7 @@ export async function restore(job) {
     const pin = await redraw(job.index, job.key, { preserve: true });
     if (keyOf(getContext()) !== job.key) return true;
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_DELETED, ctx.chat.length);
+    await finishRestoredSwipe(job);
     requestAnimationFrame(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
     if (keyOf(getContext()) === job.key) await ctx.saveChat();
     return true;

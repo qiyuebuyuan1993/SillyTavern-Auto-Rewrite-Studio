@@ -345,8 +345,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.6</strong> 修复重写失败回到原稿时，部分美化内容显示为代码块的问题。新版备份同时保留酒馆的显示文本，恢复后翻到该页时沿用酒馆排版。</p>
                 <p><strong>5.2.3-tt.5</strong> 取消随机标记。自动和手动删稿前会比较正文净字数，重写稿不足初稿一半时保留两页。从本版起，已删除的初稿可从楼层工具栏、极简主页或审校历史恢复为新页。</p>
-                <p><strong>5.2.3-tt.4</strong> 修复酒馆把接口错误保存成新页后误删初稿的问题。自动和手动删稿都会核对本次回复的完成标记。遇到明确报错或中断会保留原稿，无法确认时会同时保留初稿和候选页。</p>
               </div>
             </details>
           </section>
