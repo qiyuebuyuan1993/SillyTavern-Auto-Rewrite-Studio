@@ -5,6 +5,12 @@ import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction
 import { shiftCritiqueCacheAfterSwipeDeletion } from './src/critic-cache.js';
 
 export const REVISION = 'auto_rewrite_revision';
+// Keep backups on the floor, outside swipe.extra (which the host copies to
+// subsequent pages). Store no conversation prefix or recursive message copy.
+const DRAFTS = 'auto_rewrite_drafts';
+export function draftBackups(message) {
+    return Array.isArray(message?.[DRAFTS]) ? message[DRAFTS] : [];
+}
 export const TEMP = 'auto_rewrite_temporary';
 const RECEIPT = 'st.auto-rewrite.pending:';
 export const keyOf = ctx => `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
@@ -262,13 +268,25 @@ export function prepareDraftRemoval(job, message, draftInfo) {
         job.draftCleanupResult = 'draft-changed';
         return null;
     }
+    if ((message[DRAFTS] != null && !Array.isArray(message[DRAFTS]))
+        || draftBackups(message).some(entry => entry?.id === job.id)) {
+        job.draftCleanupResult = 'backup-conflict';
+        return null;
+    }
     const previous = { swipes: message.swipes, swipe_info: message.swipe_info, swipe_id: current, extra: message.extra };
+    if (Object.hasOwn(message, DRAFTS)) previous[DRAFTS] = message[DRAFTS];
+    const backup = {
+        id: job.id, text: job.attempt.text, page: removed, automatic: job.automatic,
+        info: { send_date: draftInfo.send_date, gen_started: draftInfo.gen_started, gen_finished: draftInfo.gen_finished,
+            extra: { api: draftInfo.extra?.api, model: draftInfo.extra?.model } },
+    };
     const removedHash = fingerprint(job.attempt.text);
     const swipes = [...previous.swipes];
     const swipeInfo = [...previous.swipe_info];
     swipes.splice(removed, 1);
     swipeInfo.splice(removed, 1);
     const next = {
+        [DRAFTS]: [...draftBackups(message), backup],
         swipes,
         swipe_info: swipeInfo.map(entry => {
             const extra = shiftRevision(entry?.extra, removed, removedHash);
@@ -278,6 +296,7 @@ export function prepareDraftRemoval(job, message, draftInfo) {
         extra: shiftRevision(previous.extra, removed, removedHash),
     };
     if (Array.isArray(message.variables)) {
+        backup.variables = structuredClone(message.variables[removed]);
         previous.variables = message.variables;
         next.variables = [...message.variables];
         next.variables.splice(removed, 1);
@@ -292,8 +311,48 @@ export function applyDraftRemoval(ctx, message, removal) {
 
 export function rollbackDraftRemoval(message, { next, previous }) {
     if (message.swipes !== next.swipes || message.swipe_id !== next.swipe_id) return false;
+    if (!Object.hasOwn(previous, DRAFTS)) delete message[DRAFTS];
     Object.assign(message, previous);
     return true;
+}
+
+// Append without changing the active reply, other page numbers or live MVU state.
+// Consume the backup in the same save, so a retry cannot append it twice.
+export async function restoreDraftPage(ctx, index, message, id) {
+    const backups = draftBackups(message);
+    const matches = backups.filter(item => item?.id === id);
+    const draft = matches[0];
+    if (ctx.chat[index] !== message || message.tt_swipe_cold || message.is_user || message.is_system
+        || !id || matches.length !== 1 || typeof draft?.text !== 'string' || !draft.text.trim()
+        || !Array.isArray(message.swipes) || !Array.isArray(message.swipe_info)
+        || message.swipe_info.length > message.swipes.length) return null;
+    const page = message.swipes.length;
+    const previous = { swipes: message.swipes, swipe_info: message.swipe_info, [DRAFTS]: backups };
+    const next = { swipes: [...message.swipes, draft.text], swipe_info: message.swipe_info.slice(),
+        [DRAFTS]: backups.filter(item => item !== draft) };
+    next.swipe_info[page] = structuredClone(draft.info ?? { extra: {} });
+    if (Array.isArray(message.variables) || draft.variables != null) {
+        if (message.variables != null && !Array.isArray(message.variables)) return null;
+        if (message.variables?.length > page) return null;
+        if (Object.hasOwn(message, 'variables')) previous.variables = message.variables;
+        next.variables = message.variables?.slice() ?? [];
+        next.variables[page] = structuredClone(draft.variables ?? {});
+    }
+    Object.assign(message, next);
+    if (!next[DRAFTS].length) delete message[DRAFTS];
+    if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
+    try {
+        await ctx.saveChat();
+    } catch (error) {
+        if (message.swipes === next.swipes && message.swipe_info === next.swipe_info
+            && message.swipes.length === page + 1 && message.swipes[page] === draft.text
+            && (message.swipe_id ?? 0) < page) {
+            if (next.variables && !Object.hasOwn(previous, 'variables')) delete message.variables;
+            Object.assign(message, previous);
+        }
+        throw error;
+    }
+    return page;
 }
 
 export function markDraftRemovalSaved(job, { removed }) {

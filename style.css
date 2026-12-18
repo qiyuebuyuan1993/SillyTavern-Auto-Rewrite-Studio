@@ -169,6 +169,10 @@ body:has(> #starw-workbench-host[data-workbench-open]) #toast-container {
   gap: 6px;
 }
 
+.auto-rewrite-footer .auto-rewrite-btn[hidden] {
+  display: none !important;
+}
+
 .auto-rewrite-btn {
   display: inline-flex;
   align-items: center;

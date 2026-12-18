@@ -98,9 +98,9 @@ function makeSwitchRow(id, title, sub = '') {
 
 const draftRemovalSwitches = [
     ['remove_auto_draft', 'removeDraftAfterAutoRewrite', '自动重写成功后删除本轮初稿',
-        '只删除本轮新生成的初稿。开启后会要求模型在末尾回传校验标记，未确认完成时保留初稿。'],
+        '只删除新生成的初稿。重写正文不足初稿一半时保留两页。删除前会在本楼层保存可恢复的备份。'],
     ['remove_manual_draft', 'removeDraftAfterManualRewrite', '手动重写成功后删除本轮初稿',
-        '只删除点击重写时选中的那一页。开启后会要求模型在末尾回传校验标记，未确认完成时保留原稿。'],
+        '只删除点击重写时选中的那一页。正文不足原稿一半时保留两页。删除前会在本楼层保存可恢复的备份。'],
 ];
 function makeRewriteSwitches(prefix) {
     return draftRemovalSwitches.map(([id, , title, sub]) => makeSwitchRow(prefix + id, title, sub)).join('')
@@ -261,6 +261,10 @@ function renderWorkbenchMarkup() {
                   </div>
                   ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
                   ${makeRewriteSwitches('rw_easy_')}
+                  <details class="rw-details" id="rw_easy_drafts">
+                    <summary>恢复已删除的初稿</summary>
+                    <div class="rw-details-body"></div>
+                  </details>
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
                   <div id="rw_easy_so_wrap" style="display:none;">
                     ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
@@ -341,8 +345,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.5</strong> 取消随机标记。自动和手动删稿前会比较正文净字数，重写稿不足初稿一半时保留两页。从本版起，已删除的初稿可从楼层工具栏、极简主页或审校历史恢复为新页。</p>
                 <p><strong>5.2.3-tt.4</strong> 修复酒馆把接口错误保存成新页后误删初稿的问题。自动和手动删稿都会核对本次回复的完成标记。遇到明确报错或中断会保留原稿，无法确认时会同时保留初稿和候选页。</p>
-                <p><strong>5.2.3-tt.3</strong> 修复重写后右翻生成新页时，新页沿用上一版重写标记的问题。翻回重写页仍可查看原稿。多页正文相同时，优先按记录的页码跳转。</p>
               </div>
             </details>
           </section>
@@ -1017,6 +1021,10 @@ function renderWorkbenchMarkup() {
                 </div>
                 <button type="button" class="rw-btn rw-btn-sm" id="rw_hist_refresh_btn">刷新记录</button>
               </div>
+              <details class="rw-details" id="rw_hist_drafts">
+                <summary>恢复已删除的初稿</summary>
+                <div class="rw-details-body"></div>
+              </details>
               <div id="rw_hist_list"></div>
             </div>
           </section>
@@ -1037,6 +1045,8 @@ export function createWorkbenchUI({
     getStoryOracleStatus,
     getMultiVersionFloors,
     getRevisionHistory,
+    getDeletedDrafts = () => [],
+    onRestoreDraft,
     readDiagnostics,
     onDiagnosticError,
     savePromptSnapshot,
@@ -1273,6 +1283,10 @@ export function createWorkbenchUI({
 
     function closeWorkbench() {
         dismissRouteDropdown();
+        for (const id of ['rw_easy_drafts', 'rw_hist_drafts']) {
+            const drafts = q(id);
+            if (drafts) drafts.open = false;
+        }
         isOpen = false;
         shadowRoot?.host.removeAttribute('data-workbench-open');
         setDiagnosticsOpen(false);
@@ -2525,7 +2539,39 @@ export function createWorkbenchUI({
     }
 
     // ========== TAB 6: HISTORY & APPEARANCE ==========
+    function renderDeletedDrafts(details) {
+        if (!details) return;
+        const body = details.querySelector('.rw-details-body');
+        body.replaceChildren();
+        if (!details.open) return;
+        const drafts = getDeletedDrafts();
+        const hint = document.createElement('div');
+        hint.className = 'rw-card-desc';
+        hint.textContent = drafts.length ? '恢复到原楼层末尾的新页，保留当前重写稿。备份随本聊天保存，恢复后移出此列表。'
+            : '本聊天暂无可恢复的初稿。仅能恢复从 5.2.3-tt.5 起由 Studio 删稿时保存的备份。';
+        body.append(hint);
+        for (const draft of drafts) {
+            const row = document.createElement('div');
+            row.className = 'rw-row';
+            const preview = document.createElement('span');
+            preview.className = 'rw-card-desc';
+            preview.textContent = '楼层 #' + draft.index + ' · 原第 ' + (draft.page + 1) + ' 页 · ' + draft.preview;
+            const restore = document.createElement('button');
+            restore.type = 'button';
+            restore.className = 'rw-btn rw-btn-sm';
+            restore.textContent = '恢复初稿';
+            restore.addEventListener('click', async () => {
+                restore.disabled = true;
+                try { await onRestoreDraft(draft); }
+                finally { renderDeletedDrafts(details); }
+            });
+            row.append(preview, restore);
+            body.append(row);
+        }
+    }
+
     function renderHistoryTab() {
+        renderDeletedDrafts(q('rw_hist_drafts'));
         const cfg = getSettings();
         const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = Boolean(cfg.ui.showTopbarButton);
         const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = cfg.ui.showFloatingOrb !== false;
@@ -3566,6 +3612,9 @@ export function createWorkbenchUI({
         });
 
         // History refresh
+        for (const id of ['rw_easy_drafts', 'rw_hist_drafts']) {
+            on(id, 'toggle', event => renderDeletedDrafts(event.currentTarget));
+        }
         on('rw_hist_refresh_btn', 'click', () => renderHistoryTab());
     }
 
@@ -3779,6 +3828,7 @@ export function createWorkbenchUI({
             <button type="button" class="auto-rewrite-btn" data-view-critique hidden title="查看、编辑或清除本楼已保存的独立审稿意见"><i class="fa-solid fa-file-lines"></i><span>审稿单</span></button>
             <button type="button" class="auto-rewrite-btn" data-quick-toggle title="临时输入本轮即时修改意见"><i class="fa-solid fa-comment-dots"></i><span>即时意见</span><span class="auto-rewrite-quick-dot" data-quick-dot hidden></span></button>
             <button type="button" class="auto-rewrite-btn" data-jump hidden><i class="fa-solid fa-clock-rotate-left"></i><span>查看原稿</span></button>
+            <button type="button" class="auto-rewrite-btn" data-restore-draft hidden title="将初稿恢复到本楼层末尾，不切换当前版本"><i class="fa-solid fa-rotate-left"></i><span>恢复初稿</span></button>
             <button type="button" class="auto-rewrite-btn" data-diff hidden title="打开多版本逐字对比与 AI 审析"><i class="fa-solid fa-code-compare"></i><span>对比</span></button>
             <span class="auto-rewrite-mode-badge" data-mode-badge title="点击进入流水线与模型配置">一体化</span>
             <label class="auto-rewrite-auto-label" title="开启后每轮新回复自动重写"><input type="checkbox" data-auto /><span>自动重写</span></label>
@@ -3825,6 +3875,7 @@ export function createWorkbenchUI({
             onQuickChange?.({ mode: shown?.quick?.mode === 'replace' ? 'append' : 'replace' });
         });
         root.querySelector('[data-quick-run]').addEventListener('click', () => onRewrite(shown?.reply));
+        root.querySelector('[data-restore-draft]').addEventListener('click', () => onRestoreDraft(shown?.deletedDraft));
         root.querySelector('[data-jump]').addEventListener('click', () => {
             if (shown?.busy) void onVersions();
             else onJump(shown?.reply, shown?.link?.target);
@@ -4087,6 +4138,9 @@ export function createWorkbenchUI({
         diffBtn.hidden = v.busy || !v.hasMultipleVersions;
 
         const jumpBtn = bar.querySelector('[data-jump]');
+        const restoreBtn = bar.querySelector('[data-restore-draft]');
+        restoreBtn.hidden = !v.deletedDraft || v.busy;
+        restoreBtn.disabled = !v.idle || v.waiting;
         jumpBtn.hidden = v.busy ? !v.canBrowse : !v.link;
         jumpBtn.disabled = !v.busy && !v.idle;
         jumpBtn.querySelector('span').textContent = v.busy ? '版本' : (v.link?.label ?? '查看原稿');
@@ -4259,6 +4313,8 @@ export function createWorkbenchUI({
         syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
         syncEntryIndicators();
         if (isOpen) {
+            renderDeletedDrafts(q('rw_easy_drafts'));
+            renderDeletedDrafts(q('rw_hist_drafts'));
             if (activeTab === 'overview') renderOverview();
             else if (activeTab === 'models') renderModelsTab();
             else if (activeTab === 'library') renderLibraryTab();

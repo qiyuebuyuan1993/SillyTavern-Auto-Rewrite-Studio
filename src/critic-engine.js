@@ -128,6 +128,17 @@ export function stripFrontendNoise(text) {
     return stripFrontendDivBlocks(stripped).trim();
 }
 
+// Measure both saved replies the same way. Analysis-only text must stay
+// empty here, even though the diff viewer falls back to showing the raw input.
+export function rewriteProseLength(text) {
+    const { prose } = extractProse(text, { fallbackToRaw: false });
+    const visible = stripFrontendNoise(prose)
+        .replace(/<(think|analysis|statusbar|status_bar)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<(?:prex?|think|thinking|thought|analysis|UpdateVariable|JSONPatch|status_block|statusbar|status_bar)\b[^>]*>[\s\S]*$/i, '')
+        .replace(/<\/?[a-z][^<>\n]*>|\s+/gi, '');
+    return Array.from(visible).length;
+}
+
 function cleanHistoryText(text) {
     return stripFrontendNoise(extractProse(text, { stripAnalysis: true }).prose);
 }

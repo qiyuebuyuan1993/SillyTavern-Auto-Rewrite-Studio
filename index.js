@@ -15,8 +15,8 @@ import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, rest
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace,
     waitForPendingTtSave } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion,
-    ownsTail, rememberStoppedFallback, revisionForSwipe, clearInheritedRevisions } from './revisions.js';
-import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
+    ownsTail, rememberStoppedFallback, revisionForSwipe, clearInheritedRevisions, draftBackups, restoreDraftPage } from './revisions.js';
+import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage, rewriteProseLength } from './src/critic-engine.js';
 import {
     deleteCritiqueCache,
     getCritiqueCache,
@@ -24,7 +24,7 @@ import {
     saveCritiqueCache,
     updateCritiqueCacheText,
 } from './src/critic-cache.js';
-import { createStaleStreamGuard, rewriteResponseError, takeCompletionLine } from './src/stream-guard.js';
+import { createStaleStreamGuard, rewriteResponseError } from './src/stream-guard.js';
 import {
     inspectMvuExtraStatus,
     prepareDeferredMvuForJob,
@@ -86,6 +86,7 @@ let normalRewriteCseHold;
 let lastRecordedKnotsBlocker;
 let pending;
 let starting;
+let restoringDraft = false;
 let running;
 let scheduler;
 let storyOracleBridge;
@@ -359,7 +360,8 @@ function composerBusy() {
     return Boolean(document.getElementById('send_textarea')?.value.trim()) || hasPendingFileAttachment();
 }
 
-function rewriteBlocker(ctx = getContext()) {
+function rewriteBlocker(ctx = getContext(), checkingRestore = false) {
+    if (restoringDraft && !checkingRestore) return '正在恢复初稿';
     if (core.isChatSaving) return '正在保存聊天';
     const streamStatus = streamGuard.classify(ctx.streamingProcessor, {
         isSendPress: Boolean(core.is_send_press),
@@ -654,6 +656,27 @@ function getMultiVersionFloors() {
     return floors;
 }
 
+function draftTarget(ctx, index, message, entry) {
+    return { key: chatKey(ctx), index, message, id: entry.id, page: entry.page,
+        automatic: Boolean(entry.automatic), preview: entry.text.slice(0, 60).replace(/\s+/g, ' ') };
+}
+
+function getDeletedDrafts() {
+    const ctx = getContext();
+    const drafts = [];
+    if (!isSingleChat(ctx)) return drafts;
+    for (let index = ctx.chat.length - 1; index >= 0; index--) {
+        const message = ctx.chat[index];
+        if (!message || message.is_user || message.is_system) continue;
+        const entries = draftBackups(message);
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const entry = entries[i];
+            if (entry?.id && typeof entry.text === 'string') drafts.push(draftTarget(ctx, index, message, entry));
+        }
+    }
+    return drafts;
+}
+
 function getRevisionHistory() {
     const floors = getMultiVersionFloors();
     const records = [];
@@ -712,6 +735,7 @@ function view() {
         ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled && running.stage !== 'critique' }
         : latestReply(ctx);
     const saved = revisionForSwipe(reply?.message);
+    const backup = saved?.id && draftBackups(reply.message).find(item => item?.id === saved.id && typeof item.text === 'string');
     const blocker = rewriteBlocker(ctx);
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
@@ -728,6 +752,7 @@ function view() {
     return {
         reply,
         link: running ? null : versionLink(reply),
+        deletedDraft: !running && backup ? draftTarget(ctx, reply.index, reply.message, backup) : null,
         status: queueStatus || status,
         queueStatus,
         busy: Boolean(running),
@@ -907,6 +932,50 @@ function cancelOngoingJob() {
         running.cancelled = true;
         ui?.cancelActiveDialog?.();
         setStatus('已取消重写');
+    }
+}
+
+async function restoreDeletedDraft(target) {
+    if (!target || restoringDraft) return false;
+    const { key, index, message, id } = target;
+    const available = () => {
+        const ctx = getContext();
+        return installed && isSingleChat(ctx) && key === chatKey(ctx) && ctx.chat[index] === message
+            && !running && !starting && !pending && !manualWait && !rewriteBlocker(ctx, true)
+            && !(knotsRewriteBlocker(ctx, index, message) ?? knotsBusyReason());
+    };
+    if (!available()) {
+        globalThis.toastr?.warning('请在原聊天空闲时刷新记录后再恢复初稿。');
+        return false;
+    }
+    restoringDraft = true;
+    try {
+        ui?.refresh();
+        if (message.tt_swipe_cold && (!await core.hydrateChatMessageSwipes?.(index) || !available())) {
+            globalThis.toastr?.warning('未能加载原楼层的全部版本，请刷新记录后再恢复。');
+            return false;
+        }
+        const page = await restoreDraftPage(getContext(), index, message, id);
+        if (page === null) {
+            globalThis.toastr?.warning('初稿已恢复或楼层版本已变化，请刷新记录。');
+            return false;
+        }
+        if (chatKey() === key && getContext().chat[index] === message) {
+            const note = '初稿已恢复至楼层 #' + index + ' 的第 ' + (page + 1) + ' 页，当前版本保持不变。';
+            setStatus(note);
+            globalThis.toastr?.success(note);
+            try {
+                await core.updateSwipeCounter?.(index);
+                if (chatKey() === key && getContext().chat[index] === message) core.refreshActiveSwipeButtons?.([index]);
+            } catch { globalThis.toastr?.info('初稿已保存，刷新聊天后可查看新页。'); }
+        }
+        return true;
+    } catch {
+        globalThis.toastr?.warning('未能确认初稿恢复已保存，请刷新记录后重试。');
+        return false;
+    } finally {
+        restoringDraft = false;
+        ui?.refresh();
     }
 }
 
@@ -1190,12 +1259,16 @@ function confirmRewrite(job, last) {
     }
     if (job.removeSourceDraft) {
         const savedPage = last.swipes?.[page];
-        if (!receipt.completedBody || receipt.completedBody !== last.mes
-            || (savedPage != null && savedPage !== last.mes)) {
-            job.unconfirmed = true;
-            return;
+        const before = rewriteProseLength(job.attempt.text);
+        const after = rewriteProseLength(last.mes);
+        if (receipt.body !== last.mes || (savedPage != null && savedPage !== last.mes)) {
+            job.unconfirmed = '收到的正文与保存内容不一致';
+        } else if (!before || !after) {
+            job.unconfirmed = '无法核对初稿或重写稿的正文长度';
+        } else if (after * 2 < before) {
+            job.unconfirmed = '重写正文仅 ' + after + ' 字，初稿 ' + before + ' 字，可能被截断';
         }
-        job.confirmedText = receipt.completedBody;
+        if (!job.unconfirmed) job.confirmedText = receipt.body;
     }
 }
 
@@ -1480,11 +1553,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             job.mvuSeedRollback = deferRes.seeded ? deferRes.rollbackInfo : null;
         }
         prepareMvu(job);
-        let instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
-        if (job.removeSourceDraft) {
-            job.completionMark = '[[STUDIO_OK_' + job.id.split('-').at(-1) + ']]';
-            instruction += '\n\n【完成校验】按要求写完全部回复后，在最末另起一行原样输出 ' + job.completionMark + '，仅一次。';
-        }
+        const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
         const routeSelection = { ...settings() };
         const independentApi = Boolean(routeSelection.rewriterApiPresetId);
         // Active TT Agent runs use a frozen model connection instead of the transport hook.
@@ -1583,7 +1652,6 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         job.route?.assertApplied?.();
-        if (last && !last.is_user && !last.is_system) takeCompletionLine(last, job.completionMark);
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
             throw new Error('未收到可用的重写正文');
         }
@@ -1621,7 +1689,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             return job.inplace ? commitInplace(job, commitTarget) : collapse(job, last);
         });
         if (job.unconfirmed) {
-            const note = '未能确认重写完成，已保留初稿和候选页，请核对正文。';
+            const note = job.unconfirmed + '，已保留初稿和候选页，请核对正文。';
             setStatus(note);
             globalThis.toastr?.info(note);
             return;
@@ -1650,7 +1718,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         const completionStatus = job.stopRequested
             ? '已停止，当前重写稿已保留，原稿仍在上一版'
-            : job.draftRemoved ? '重写已完成，已删除本轮初稿'
+            : job.draftRemoved ? '重写已完成，已删除本轮初稿，可从工作台恢复'
             : job.draftRemovalFailed ? '重写已保存，初稿删除未保存，已保留初稿'
             : (isDual
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
@@ -1891,6 +1959,8 @@ export function enable() {
         getStoryOracleStatus: () => inspectStoryOracleStatus(getContext()),
         getMultiVersionFloors,
         getRevisionHistory,
+        getDeletedDrafts,
+        onRestoreDraft: restoreDeletedDraft,
         readDiagnostics,
         onDiagnosticError: (event, error) => diagnostics.record(event, { error: describeStudioError(error) }),
         savePromptSnapshot,
@@ -2120,8 +2190,7 @@ export function enable() {
             const page = message.swipe_id ?? 0;
             if (message.is_user || message.is_system || (running.inplace && message === running.source
                 && (!running.nativeStarted || page !== running.targetSwipe))) return;
-            const completedBody = takeCompletionLine(message, running.completionMark);
-            running.replyReceipt = { message, index, page, stream: replyStream(running, ctx, index), completedBody };
+            running.replyReceipt = { message, index, page, stream: replyStream(running, ctx, index), body: message.mes };
             running.responseError ||= rewriteResponseError(message.mes, running.apiErrorLabel);
             running.replyReceivedAt ??= performance.now();
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');

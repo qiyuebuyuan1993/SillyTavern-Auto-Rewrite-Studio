@@ -15,7 +15,7 @@ const ANALYSIS_TAG_PATTERNS = [
  * Also handles unclosed leading <pre>...</pre> or malformed <pre>...<pre> pairs
  * that models sometimes emit.
  */
-export function extractProse(rawText, { stripAnalysis = true } = {}) {
+export function extractProse(rawText, { stripAnalysis = true, fallbackToRaw = true } = {}) {
     const raw = String(rawText ?? '');
     if (!stripAnalysis) {
         return { prose: raw.trim(), extractedNotes: '', hadAnalysis: false };
@@ -47,7 +47,7 @@ export function extractProse(rawText, { stripAnalysis = true } = {}) {
 
     const prose = working.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     return {
-        prose: prose || raw.trim(),
+        prose: prose || (fallbackToRaw ? raw.trim() : ''),
         extractedNotes: notes.join('\n\n---\n\n'),
         hadAnalysis: notes.length > 0,
     };

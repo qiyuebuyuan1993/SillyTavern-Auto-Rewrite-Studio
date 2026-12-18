@@ -45,8 +45,16 @@ async function check(mobile) {
         };
         const patch = values => Object.assign(cfg, values);
         let models = [];
+        const drafts = ['bar', 'history', 'easy'].map(id => ({ id, index: 1, page: 0, preview: '<img>初稿' }));
+        window.restored = [];
         window.ui = createWorkbenchUI({
-            getSettings: () => cfg, saveSettings() {}, getView: () => ({ reply: { index: 1 }, idle: true }),
+            getSettings: () => cfg, saveSettings() {}, getView: () => ({ reply: { index: 1 }, idle: true, deletedDraft: drafts[0] }),
+            getDeletedDrafts: () => drafts,
+            onRestoreDraft: async draft => {
+                restored.push(draft.id);
+                drafts.splice(drafts.indexOf(draft), 1);
+                ui.refresh();
+            },
             getRouting: () => ({ models }), onRoute: patch, onPresetRoute: patch,
             getRevisionHistory: () => [
                 { floorIndex: 1, swipeId: 2, originalSwipe: null, versionLabel: 'Deleted source' },
@@ -101,6 +109,11 @@ async function check(mobile) {
     const toggle = async id => page.locator('#' + id + ' + .rw-switch-track').click();
     await page.evaluate(() => ui.openWorkbench('overview'));
     await bar.waitFor({ state: 'attached' });
+    const easy = page.locator('#rw_easy_drafts');
+    await easy.locator('summary').click();
+    await easy.locator('button').last().click();
+    assert.equal(await easy.locator('img').count(), 0);
+    assert.deepEqual(await page.evaluate(() => restored), ['easy']);
     await toggle('rw_easy_remove_manual_draft');
     await toggle('rw_easy_show_message_bar');
     await page.locator('[data-exp-mode="pro"]').click();
@@ -115,9 +128,17 @@ async function check(mobile) {
     assert.equal(await page.evaluate(() => cfg.auto), true);
     await page.evaluate(() => ui.openWorkbench('history'));
     const history = page.locator('#rw_hist_list');
+    const backups = page.locator('#rw_hist_drafts');
+    await backups.locator('summary').click();
+    await backups.locator('button').last().click();
+    assert.deepEqual(await page.evaluate(() => restored), ['easy', 'history']);
     assert.match(await history.innerText(), /原稿已删除/);
     assert.equal(await history.locator('[data-goto-diff]').count(), 1);
     assert.equal(await history.locator('[data-goto-diff]').getAttribute('data-orig'), '0');
+    await page.evaluate(() => ui.closeWorkbench());
+    await bar.locator('[data-restore-draft]').click();
+    assert.deepEqual(await page.evaluate(() => restored), ['easy', 'history', 'bar']);
+    await bar.locator('[data-restore-draft]').waitFor({ state: 'hidden' });
     await page.evaluate(() => ui.dispose());
     assert.equal(await page.locator('.auto-rewrite-footer, .rw-route-select').count(), 0);
     assert.deepEqual(errors, []);

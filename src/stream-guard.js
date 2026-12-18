@@ -1,19 +1,3 @@
-// TT reports some provider errors as normally finished swipes. Only a reply
-// ending with the current task's unique line can authorize draft removal.
-export function takeCompletionLine(message, mark) {
-    if (!mark || typeof message.mes !== 'string') return '';
-    const raw = message.mes.trimEnd();
-    const start = raw.indexOf(mark);
-    if (start < 0) return '';
-    const complete = start === raw.length - mark.length && /\n[ \t]*$/.test(raw.slice(0, start));
-    const strip = text => typeof text === 'string' && text.includes(mark) ? text.replaceAll(mark, '').trimEnd() : text;
-    message.mes = strip(raw);
-    const page = message.swipe_id ?? 0;
-    if (typeof message.swipes?.[page] === 'string') message.swipes[page] = strip(message.swipes[page]);
-    if (message.extra?.display_text) message.extra.display_text = strip(message.extra.display_text);
-    return complete && message.mes.trim() && message.mes.trim() !== '...' ? message.mes : '';
-}
-
 // TT can deliver a provider failure as an ordinary assistant message, even
 // appending its localized label to the last partial token of a working stream.
 // Only return a safe description. Provider details can contain private data.
