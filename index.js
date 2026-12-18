@@ -24,7 +24,7 @@ import {
     saveCritiqueCache,
     updateCritiqueCacheText,
 } from './src/critic-cache.js';
-import { createStaleStreamGuard } from './src/stream-guard.js';
+import { createStaleStreamGuard, rewriteResponseError, takeCompletionLine } from './src/stream-guard.js';
 import {
     inspectMvuExtraStatus,
     prepareDeferredMvuForJob,
@@ -461,7 +461,7 @@ async function readDiagnostics(floorIndex) {
                 waiting: describeStudioStatus(queued.waitReason), writesSettled: Boolean(queued.writesSettled) } : null,
             active: task ? { floor: task.index, sourcePage: task.attempt.swipeId + 1, automatic: task.automatic,
                 stage: task.stage, path: task.inplace ? 'native-swipe' : task.feedback ? 'feedback-turn' : 'preparing',
-                replyReceived: Boolean(task.replyReceived), cleanup: task.draftCleanupResult ?? null } : null,
+                replyReceived: Boolean(task.replyReceipt), cleanup: task.draftCleanupResult ?? null } : null,
         },
         floor: readStudioFloorDiagnostic(message, index, REVISION),
         ...(swipeReadError ? { swipeReadError } : {}),
@@ -738,7 +738,7 @@ function view() {
         stopping: Boolean(running?.stopRequested),
         stopped: Boolean(saved?.stopped),
         networkLabelAtStart: running?.networkLabelAtStart,
-        receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
+        receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceipt && !running.stopRequested && !running.cancelled),
         canBrowse: Boolean(running && !running.cancelled && running.stage !== 'critique' && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source),
         idle: !blocker,
         canRewrite: !running && !busyComposer && (!blocker || blocker === '正在保存聊天'),
@@ -1019,6 +1019,7 @@ function captureAutomaticReply(id, type) {
     const ctx = getContext();
     const attempt = latestReply(ctx);
     if (!attempt || attempt.key !== cycle.key || Number(id) !== attempt.index) return;
+    if (rewriteResponseError(attempt.text, apiErrorLabel(ctx))) return;
     const stream = ctx.streamingProcessor;
     if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
     pending = { ...attempt, cycleId: cycle.id, removableDraft: isNewAutomaticDraft(attempt, cycle) };
@@ -1156,6 +1157,46 @@ async function notifySavedRewrite(ctx, job) {
         chat: ctx.chat, messageId: job.index, message, swipeId: message.swipe_id, revisionId: revision.id,
     });
     diagnostics.record('rewrite-handoff', { floor: job.index, page: message.swipe_id + 1 });
+}
+
+function apiErrorLabel(ctx) {
+    return typeof ctx.t === 'function' ? `[${ctx.t`API Error`}]` : '[API Error]';
+}
+
+function replyStream(job, ctx, index) {
+    const stream = ctx.streamingProcessor ?? core.streamingProcessor;
+    return stream && stream !== job.previousStream && stream.messageId === index ? stream : null;
+}
+
+// A native swipe can resolve after a rejected request. A new page, text,
+// GENERATION_ENDED and even a successful host save are not success receipts.
+function confirmRewrite(job, last) {
+    const ctx = getContext();
+    const receipt = job.replyReceipt;
+    const index = ctx.chat.length - 1;
+    const page = last.swipe_id ?? 0;
+    const failure = job.responseError || rewriteResponseError(last.mes, job.apiErrorLabel)
+        || rewriteResponseError(last.swipes?.[page], job.apiErrorLabel);
+    if (failure) throw new Error(failure);
+    if (job.stopRequested) return;
+    if (receipt?.message !== last || receipt.index !== index || receipt.page !== page
+        || ctx.chat[index] !== last || (job.inplace && last === job.source && page !== job.targetSwipe)) {
+        throw new Error('未收到本轮重写目标页的完成确认');
+    }
+    for (const stream of [receipt.stream, replyStream(job, ctx, index)]) {
+        if (stream?.isStopped || stream?.abortController?.signal?.aborted || stream?.isFinished === false) {
+            throw new Error('重写响应中断，未确认完整正文');
+        }
+    }
+    if (job.removeSourceDraft) {
+        const savedPage = last.swipes?.[page];
+        if (!receipt.completedBody || receipt.completedBody !== last.mes
+            || (savedPage != null && savedPage !== last.mes)) {
+            job.unconfirmed = true;
+            return;
+        }
+        job.confirmedText = receipt.completedBody;
+    }
 }
 
 function stoppedReply(job) {
@@ -1439,7 +1480,11 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             job.mvuSeedRollback = deferRes.seeded ? deferRes.rollbackInfo : null;
         }
         prepareMvu(job);
-        const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
+        let instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
+        if (job.removeSourceDraft) {
+            job.completionMark = '[[STUDIO_OK_' + job.id.split('-').at(-1) + ']]';
+            instruction += '\n\n【完成校验】按要求写完全部回复后，在最末另起一行原样输出 ' + job.completionMark + '，仅一次。';
+        }
         const routeSelection = { ...settings() };
         const independentApi = Boolean(routeSelection.rewriterApiPresetId);
         // Active TT Agent runs use a frozen model connection instead of the transport hook.
@@ -1512,6 +1557,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             promptRoles: core.extension_prompt_roles,
         });
         job.extraPromptArmed = Boolean(job.extraPromptPlan?.enabled);
+        job.apiErrorLabel = apiErrorLabel(liveCtx);
+        job.previousStream = liveCtx.streamingProcessor ?? core.streamingProcessor;
         job.generating = true;
         const presetSuffix = job.presetRoute?.active ? ` · 预设：${job.presetRoute.label}` : '';
         setStatus(`${isDual ? '阶段 2/2 正在重写' : (automatic ? '正在自动重写' : '正在重写')} · ${job.route.label}${presetSuffix}`);
@@ -1536,9 +1583,11 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         job.route?.assertApplied?.();
+        if (last && !last.is_user && !last.is_system) takeCompletionLine(last, job.completionMark);
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
             throw new Error('未收到可用的重写正文');
         }
+        confirmRewrite(job, last);
         const liveResult = last;
         let commitTarget = last;
         if (job.inplace) {
@@ -1571,6 +1620,12 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             job.timing.finishedAt ??= Date.now();
             return job.inplace ? commitInplace(job, commitTarget) : collapse(job, last);
         });
+        if (job.unconfirmed) {
+            const note = '未能确认重写完成，已保留初稿和候选页，请核对正文。';
+            setStatus(note);
+            globalThis.toastr?.info(note);
+            return;
+        }
         job.completed = true;
         void notifySavedRewrite(ctx, job).catch(error => {
             diagnostics.record('rewrite-handoff-failed', { floor: job.index, error: describeStudioError(error) });
@@ -1966,7 +2021,7 @@ export function enable() {
                 const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
                     && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
                 if (rootSwipe || toolContinuation) {
-                    running.replyReceived = false;
+                    running.replyReceipt = null;
                     running.nativeStarted = true;
                     running.rewriteRequestType = type;
                     running.validateTtRewritePrompt = false;
@@ -1995,6 +2050,7 @@ export function enable() {
                 clearRewriterExtraPrompts(getContext(), running, { keepArmed: true });
                 return;
             } else if (!running.inplace && running.generating && options?.automatic_trigger) {
+                running.replyReceipt = null;
                 running.rewriteRequestType = type || 'normal';
                 const curCtx = getContext();
                 applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
@@ -2058,13 +2114,21 @@ export function enable() {
         if (running?.generating && !running.generationFinished && !running.stopRequested
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
-            running.replyReceived = true;
+            const ctx = getContext();
+            const index = Number(id);
+            const message = ctx.chat[index];
+            const page = message.swipe_id ?? 0;
+            if (message.is_user || message.is_system || (running.inplace && message === running.source
+                && (!running.nativeStarted || page !== running.targetSwipe))) return;
+            const completedBody = takeCompletionLine(message, running.completionMark);
+            running.replyReceipt = { message, index, page, stream: replyStream(running, ctx, index), completedBody };
+            running.responseError ||= rewriteResponseError(message.mes, running.apiErrorLabel);
             running.replyReceivedAt ??= performance.now();
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
         }
         markStaging(running);
         ui?.refresh();
-    });
+    }, { first: true });
     subscribe(events.CHARACTER_MESSAGE_RENDERED || events.MESSAGE_RECEIVED, captureAutomaticReply);
     subscribe(events.GENERATION_ENDED, () => {
         if (globalThis.__TAURITAVERN__ && observedTtGeneration) {

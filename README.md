@@ -1,5 +1,13 @@
 # SillyTavern Auto Rewrite Studio（正文重写 · 审校工作台）
 
+## TT 联用维护版 5.2.3-tt.4 更新公告（2026-12-18）
+
+本版在 [Studio 5.2.3](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio) 基础上修改，沿用 [AGPL-3.0](LICENSE)。
+
+- 修复酒馆将接口报错保存成新页后误删初稿的问题。已识别的接口错误和流式中断会保留原稿。
+- 开启自动或手动删稿后，Studio 会在对应的重写请求中要求模型写完正文，再另起一行回传当轮随机标记。保存正文时会去掉标记。关闭删稿时不加这条指令，也不会增加模型请求次数。
+- 只有目标页收到完成标记、正文有效且保存前核对一致，才允许删除本轮初稿。模型漏写标记、输出被截断或标记被正则过滤时，即使酒馆已经保存了新页，Studio 也会保留初稿和可用的候选页，提示你核对。
+
 ## TT 联用维护版 5.2.3-tt.3 更新公告（2026-12-18）
 
 本版在 [Studio 5.2.3](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio) 基础上修改，沿用 [AGPL-3.0](LICENSE)。

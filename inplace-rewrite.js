@@ -325,7 +325,10 @@ export async function commitInplace(job, result) {
     const intermediates = ctx.chat.slice(job.index + 1).filter((m, offset) => m !== result
         && (job.resultIndex == null || job.index + 1 + offset !== job.resultIndex)
         && (!job.stopRequested || job.index + 1 + offset !== job.stoppedIndex));
-    if (intermediates.length) final.extra[REVISION].intermediates = clone(intermediates);
+    if (job.unconfirmed) {
+        delete final.extra[REVISION];
+        if (intermediates.length) final.extra.auto_rewrite_intermediates = clone(intermediates);
+    } else if (intermediates.length) final.extra[REVISION].intermediates = clone(intermediates);
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = original.swipes.length;
     final.swipe_info = [...original.swipe_info, info(final)];

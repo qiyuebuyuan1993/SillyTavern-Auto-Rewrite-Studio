@@ -252,6 +252,7 @@ test('owned TT rewrite appends to the request user row and resumes only the earl
             firstReply.mes = 'Studio 成稿';
             firstReply.swipes.push(firstReply.mes);
             firstReply.swipe_info.push({ extra: {} });
+            await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 3, 'swipe');
             knotsBusy = true;
             result.resolve();
         } catch (error) {
@@ -424,17 +425,30 @@ test('existing settings keep the toolbar and do not opt in to manual deletion', 
     assert.equal(normalizeSettings({ removeDraftAfterManualRewrite: 'false' }).settings.removeDraftAfterManualRewrite, false);
 });
 
-function setupRewrite(t, flags, { tt = true, stop = false } = {}) {
+function setupRewrite(t, flags, { tt = true, stop = false, reply } = {}) {
     const host = makeHost({ tt });
     const { ctx, source } = host;
     Object.assign(ctx.extensionSettings.rewrite_writer, flags);
+    ctx.getPromptCollection = () => ({ rows: [], has: id => id === 'chatHistory', add(row) { this.rows.push(row); } });
     ctx.swipe = { async to(_event, _direction, { forceSwipeId }) {
         source.swipe_id = forceSwipeId;
         await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
-        source.mes = '手动成稿';
+        let task = Object.values(ctx.extensionPrompts).join('\n');
+        if (tt) {
+            const projected = [{ ...ctx.chat[0], [CHAT_MESSAGE_ID]: 0 }];
+            globalThis.autoRewriteStudioCaptureTtPrompt(projected, 1024, () => assert.fail('anchor rejected'), 'swipe');
+            task = promptManager.getPromptCollection('swipe').rows.at(-1).content;
+            const prompt = [{ role: 'user', content: projected[0].mes + '\n\n' + task }];
+            await ctx.eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY, { chat: prompt });
+            await ctx.eventSource.emit(eventTypes.GENERATE_AFTER_DATA, { prompt }, false);
+        }
+        const mark = task.match(/\[\[STUDIO_OK_[a-z0-9]+\]\]/)?.[0];
+        host.mark = mark;
+        source.mes = reply ? reply(mark) : '手动成稿' + (mark && !stop ? '\n' + mark : '');
         source.swipes.push(source.mes);
         source.swipe_info.push({ extra: {} });
         if (stop) await ctx.eventSource.emit(eventTypes.GENERATION_STOPPED);
+        else await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 1, 'swipe');
     } };
     enable();
     t.after(disable);
@@ -454,6 +468,7 @@ async function rewriteThirdPage(t, tt = true) {
     source.mes = source.swipes[2];
     await ctx.onRewrite(ctx.getView().reply);
     await finishRewrite(ctx);
+    assert.equal(host.mark, undefined, 'no change to the prompt without draft removal');
     assert.equal(source.swipe_id, 3);
     assert.equal(source.extra[REVISION].sourceSwipe, 2);
     return host;
@@ -684,6 +699,175 @@ test('failed manual TT save restores the selected draft without notifying deleti
     assert.ok(!emitted.some(([name]) => name === eventTypes.MESSAGE_SWIPE_DELETED));
 });
 
+for (const [reason, text, signal] of [
+    ['swallowed 502 with partial text', '未完成的开头', 'aborted'],
+    ['no receipt despite generation end', '残留文本', 'none'],
+    ['aborted stream with a receive event', '中途断开', 'abort-received'],
+    ['gateway response', '502 Bad Gateway', 'received'],
+    ['TT saved Markdown error', '**[API 错误]**\\\n**Custom OpenAI endpoint failed with status 503: 分组 demo 下模型 [Test]example-model 无可用渠道**  ', 'saved'],
+    ['TT appended error', '半截正文[API 错误]\nCustom OpenAI endpoint failed with status 502: Bad Gateway', 'saved'],
+    ['TT translated error', '[API Error]\nGeneration request failed', 'saved'],
+    ['TT error normalized by a listener', '[API 错误]\n网络连接超时', 'changed'],
+    ['proxy error page', '<html><head><title>502 Bad Gateway</title></head></html>', 'received'],
+    ['API error response', '{"error":{"code":502,"message":"Bad Gateway"}}', 'received'],
+    ['receipt for the previous page', '残留的部分输出', 'wrong-swipe'],
+]) {
+    test(`automatic cleanup protects the first draft on ${reason}`, { timeout: 2500 }, async t => {
+        const { ctx, states, emitted } = setupRewrite(t, { auto: true, removeDraftAfterAutoRewrite: true });
+        const log = t.mock.method(console, 'error', () => {});
+        ctx.chat.push({ is_user: true, mes: '新的输入' });
+        await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+        const draft = { is_user: false, mes: '完整初稿', swipe_id: 0, swipes: ['完整初稿'],
+            extra: { keep: true }, swipe_info: [{ extra: { keep: true } }] };
+        ctx.chat.push(draft);
+        const original = structuredClone(draft);
+        ctx.swipe.to = async (_event, _direction, { forceSwipeId }) => {
+            draft.swipe_id = forceSwipeId;
+            await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+            if (signal === 'wrong-swipe') {
+                draft.swipe_id = 0;
+                await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 3, 'swipe');
+                draft.swipe_id = forceSwipeId;
+            }
+            draft.mes = text;
+            draft.swipes.push(text);
+            draft.swipe_info.push({ extra: {} });
+            if (signal.startsWith('abort')) {
+                const abortController = new AbortController();
+                abortController.abort();
+                ctx.streamingProcessor = { messageId: 3, isStopped: true, abortController };
+            }
+            if (signal.endsWith('received') || signal === 'saved' || signal === 'changed') {
+                await ctx.eventSource.emit(eventTypes.MESSAGE_RECEIVED, 3, 'swipe');
+            }
+            if (signal === 'saved' || signal === 'changed') {
+                if (signal === 'changed') draft.swipes[forceSwipeId] = draft.mes = '被格式化过的错误页';
+                await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 3, 'swipe');
+                await ctx.saveChat();
+            }
+            if (signal === 'abort-received') ctx.streamingProcessor = null;
+            await ctx.eventSource.emit(eventTypes.GENERATION_ENDED);
+            // Native endSwipe can resolve despite the failed HTTP request.
+        };
+        await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 3, 'normal');
+        await finishRewrite(ctx);
+        assert.deepEqual(draft.swipes, original.swipes);
+        assert.deepEqual(draft, original);
+        assert.deepEqual(states.at(-1).chat[3], original);
+        assert.ok(states.every(state => state.chat[3].swipes.includes('完整初稿')));
+        assert.ok(!emitted.some(([event]) => [eventTypes.MESSAGE_SWIPE_DELETED, 'auto-rewrite-studio:rewrite-saved'].includes(event)));
+        assert.equal(log.mock.callCount(), 1);
+        assert.match(ctx.getView().status, /原稿已保留/);
+        if (reason === 'TT saved Markdown error') {
+            const diagnostic = await ctx.readDiagnostics();
+            assert.equal(diagnostic.events.findLast(row => row.event === 'rewrite-failed').error.httpStatus, 503);
+            assert.doesNotMatch(JSON.stringify(diagnostic), /无可用渠道|example-model/);
+        }
+    });
+}
+
+for (const [name, reply] of [
+    ['only the completion marker', mark => mark],
+    ['an error with a completion marker', mark => '[API Error]\nServer overloaded\n' + mark],
+]) {
+    test('rejects ' + name, { timeout: 2500 }, async t => {
+        const { ctx, source, emitted } = setupRewrite(t, { removeDraftAfterManualRewrite: true }, { reply });
+        const log = t.mock.method(console, 'error', () => {});
+        await ctx.onRewrite();
+        await finishRewrite(ctx);
+        assert.equal(log.mock.callCount(), 1);
+        assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿']);
+        assert.equal(source.mes, '本轮首稿');
+        assert.ok(!emitted.some(([event]) => event === eventTypes.MESSAGE_SWIPE_DELETED));
+    });
+}
+
+test('a localized error page does not start a second automatic generation', { timeout: 2500 }, async t => {
+    const { ctx, source, states } = setupRewrite(t, { auto: true, removeDraftAfterAutoRewrite: true });
+    ctx.t = () => 'Erreur API';
+    source.swipe_id = source.swipes.length;
+    await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+    source.mes = '[Erreur API]\nService indisponible';
+    source.swipes.push(source.mes);
+    source.swipe_info.push({ extra: {} });
+    await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+    await ctx.eventSource.emit(eventTypes.GENERATION_ENDED);
+    await finishRewrite(ctx);
+    assert.equal(states.length, 0);
+    assert.equal(source.swipes.length, 3);
+});
+
+for (const [name, reply] of [
+    ['arbitrary text without an API error label', () => '上游暂时无法继续，请稍后再试。'],
+    ['truncated prose', () => '她刚走到窗边，就听见'],
+    ['a plausible full reply', () => '远处的灯一盏盏熄灭了。'],
+    ['a stale marker', () => '旧回复\n[[STUDIO_OK_old]]'],
+    ['an echoed instruction', mark => '请在结尾输出 ' + mark],
+    ['a suffix after the marker', mark => '上半段\n' + mark + '\nunexpected response'],
+    ['two markers', mark => '内容\n' + mark + '\n' + mark],
+]) {
+    test('saved automatic swipe keeps the draft on ' + name, { timeout: 2500 }, async t => {
+        const host = setupRewrite(t, { auto: true, removeDraftAfterAutoRewrite: true }, { reply });
+        const { ctx, source, states, emitted } = host;
+        const generate = ctx.swipe.to;
+        ctx.swipe.to = async (...args) => {
+            await generate(...args);
+            await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+            await ctx.saveChat();
+            await ctx.eventSource.emit(eventTypes.GENERATION_ENDED);
+        };
+        source.swipe_id = source.swipes.length;
+        await ctx.eventSource.emit(eventTypes.GENERATION_STARTED, 'swipe', {}, false);
+        source.mes = '本轮完整初稿';
+        source.swipes.push(source.mes);
+        source.swipe_info.push({ extra: {} });
+        await ctx.eventSource.emit(eventTypes.CHARACTER_MESSAGE_RENDERED, 1, 'swipe');
+        await finishRewrite(ctx);
+        assert.ok(host.mark);
+        assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', '本轮完整初稿', reply(host.mark).replaceAll(host.mark, '').trimEnd()]);
+        assert.ok(states.every(state => state.chat[1].swipes.includes('本轮完整初稿')));
+        assert.ok(!JSON.stringify(states).includes(host.mark));
+        assert.equal(source.extra[REVISION], undefined);
+        assert.equal(source.swipe_info.at(-1).extra[REVISION], undefined);
+        assert.ok(!emitted.some(([event]) => [eventTypes.MESSAGE_SWIPE_DELETED, 'auto-rewrite-studio:rewrite-saved'].includes(event)));
+        assert.match(ctx.getView().status, /保留初稿和候选页/);
+    });
+}
+
+for (const tt of [true, false]) {
+    test((tt ? 'TT' : 'ST') + ' keeps unverified manual results and verifies only the current reply', async t => {
+        let previous;
+        const story = '她指了指屏幕上的 502 Bad Gateway，转身走进 503 号房。';
+        const host = setupRewrite(t, { removeDraftAfterManualRewrite: true }, { tt, reply: mark => {
+            const text = previous ? story + '\r\n' + mark + '  ' : '不确定的回复';
+            previous = mark;
+            return text;
+        } });
+        const { ctx, source, states } = host;
+        await ctx.onRewrite();
+        await finishRewrite(ctx);
+        const old = previous;
+        assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', '不确定的回复']);
+        await ctx.onRewrite();
+        await finishRewrite(ctx);
+        assert.ok(old && previous && old !== previous);
+        assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', story]);
+        assert.equal(source.mes, story);
+        assert.doesNotMatch(JSON.stringify(states), /STUDIO_OK_/);
+    });
+}
+
+test('a different body substituted after a valid completion cannot authorize manual cleanup', async t => {
+    const { ctx, source } = setupRewrite(t, { removeDraftAfterManualRewrite: true });
+    ctx.eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
+        source.swipes[source.swipe_id] = source.mes = '替换掉的内容';
+    });
+    await ctx.onRewrite();
+    await finishRewrite(ctx);
+    assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', '替换掉的内容']);
+    assert.equal(source.extra[REVISION], undefined);
+});
+
 for (const remove of [false, true]) {
     test(remove ? 'automatic cleanup still removes new drafts with manual cleanup off'
         : 'manual cleanup never authorizes automatic draft removal', { timeout: 2500 }, async t => {
@@ -724,7 +908,7 @@ async function prepareJob(options) {
     const job = {
         id: 'rewrite-test-result', index: 1, source, original: structuredClone(source),
         key: keyOf(ctx), prefix: [ctx.chat[0]], attempt: { swipeId: 1, text: source.mes },
-        draftCleanupRequested: true, removeSourceDraft: true, automatic: true,
+        draftCleanupRequested: true, removeSourceDraft: true, confirmedText: 'Studio 成稿', automatic: true,
         steps: [], recordSaveStep(step) { this.steps.push(step); },
         recordSavePlan(reason) { this.savePlan = reason; },
         recordSaveChanges(changes) { this.saveChanges = changes; },
@@ -733,6 +917,15 @@ async function prepareJob(options) {
     states.length = 0;
     return { ...fixture, job, result: { is_user: false, mes: 'Studio 成稿', extra: {} } };
 }
+
+test('the final write refuses to remove a draft with no matching confirmation', async () => {
+    const { source, job, result, emitted } = await prepareJob();
+    result.mes = '保存前被更改的回复';
+    await commitInplace(job, result);
+    assert.equal(job.draftCleanupResult, 'rewrite-not-confirmed');
+    assert.deepEqual(source.swipes, ['既有成稿', '本轮首稿', result.mes]);
+    assert.ok(!emitted.some(([name]) => name === eventTypes.MESSAGE_SWIPE_DELETED));
+});
 
 test('TT saves the final swipe and removes the proven draft in the same write', async () => {
     const { ctx, source, job, result, states, emitted } = await prepareJob();

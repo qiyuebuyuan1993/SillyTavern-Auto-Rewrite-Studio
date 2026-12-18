@@ -250,6 +250,10 @@ export function prepareDraftRemoval(job, message, draftInfo) {
         job.draftCleanupResult = 'stopped';
         return null;
     }
+    if (!job.confirmedText || job.confirmedText !== message.mes) {
+        job.draftCleanupResult = 'rewrite-not-confirmed';
+        return null;
+    }
     if (!(removed < current) || revision?.id !== job.id || revision.rewrittenSwipe !== current || !text || text === '...') {
         job.draftCleanupResult = 'rewrite-target-changed';
         return null;
@@ -362,6 +366,7 @@ export async function collapse(job, result) {
         rewriteModel: job.route?.label || '',
         feedbackUsed: job.feedbackSummary || '',
         stopped: Boolean(job.stopRequested), mvuPending: Boolean(job.mvuPending) };
+    if (job.unconfirmed) delete final.extra[REVISION];
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = rewrittenSwipe;
     final.swipe_info = [...original.swipe_info, info(final)];

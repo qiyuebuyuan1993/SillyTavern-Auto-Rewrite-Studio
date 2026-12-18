@@ -98,9 +98,9 @@ function makeSwitchRow(id, title, sub = '') {
 
 const draftRemovalSwitches = [
     ['remove_auto_draft', 'removeDraftAfterAutoRewrite', '自动重写成功后删除本轮初稿',
-        '只删除新生成的初稿，保留其他版本。'],
+        '只删除本轮新生成的初稿。开启后会要求模型在末尾回传校验标记，未确认完成时保留初稿。'],
     ['remove_manual_draft', 'removeDraftAfterManualRewrite', '手动重写成功后删除本轮初稿',
-        '只删除点击重写时选中的那一页。重写失败或中途停止时保留原稿。'],
+        '只删除点击重写时选中的那一页。开启后会要求模型在末尾回传校验标记，未确认完成时保留原稿。'],
 ];
 function makeRewriteSwitches(prefix) {
     return draftRemovalSwitches.map(([id, , title, sub]) => makeSwitchRow(prefix + id, title, sub)).join('')
@@ -341,8 +341,8 @@ function renderWorkbenchMarkup() {
             <details class="rw-details">
               <summary><span>版本更新说明</span></summary>
               <div class="rw-details-body">
+                <p><strong>5.2.3-tt.4</strong> 修复酒馆把接口错误保存成新页后误删初稿的问题。自动和手动删稿都会核对本次回复的完成标记。遇到明确报错或中断会保留原稿，无法确认时会同时保留初稿和候选页。</p>
                 <p><strong>5.2.3-tt.3</strong> 修复重写后右翻生成新页时，新页沿用上一版重写标记的问题。翻回重写页仍可查看原稿。多页正文相同时，优先按记录的页码跳转。</p>
-                <p><strong>5.2.3-tt.2</strong> 手动重写成功后可单独选择删除本次原稿，默认保留。楼层下方的工具栏可整排隐藏。重写模型和对话补全预设支持下拉美化，模型仍可手填或用 API 管理器填入。</p>
               </div>
             </details>
           </section>
