@@ -68,6 +68,9 @@ globalThis.document = Object.assign(new EventTarget(), {
     getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
 });
 globalThis.window = new EventTarget();
+globalThis.HTMLSelectElement = class {};
+globalThis.HTMLInputElement = class {};
+globalThis.HTMLTextAreaElement = class {};
 globalThis.dispatchEvent = window.dispatchEvent.bind(window);
 globalThis.$ = () => ({ on() {}, off() {} });
 
@@ -426,6 +429,9 @@ test('existing settings keep the toolbar and do not opt in to manual deletion', 
     assert.equal(settings.removeDraftAfterAutoRewrite, true);
     assert.equal(settings.removeDraftAfterManualRewrite, false);
     assert.equal(settings.ui.showMessageBar, true);
+    assert.equal(settings.ui.chatBarMode, 'expanded');
+    assert.equal(normalizeSettings({ ui: { showMessageBar: false } }).settings.ui.chatBarMode, 'hidden');
+    assert.equal(normalizeSettings({ ui: { chatBarMode: 'collapsed' } }).settings.ui.chatBarMode, 'collapsed');
     settings.ui.showMessageBar = false;
     settings.removeDraftAfterManualRewrite = true;
     assert.equal(normalizeSettings(settings).settings.ui.showMessageBar, false);
@@ -465,6 +471,19 @@ function setupRewrite(t, flags, { tt = true, stop = false, reply } = {}) {
 async function finishRewrite(ctx) {
     while (globalThis[runtime].hasRewriteWork(ctx.chat)) await new Promise(setImmediate);
 }
+
+test('a missing independent route stops before critic, swipe and chat save', async t => {
+    const { ctx, states, source } = setupRewrite(t, {
+        pipelineMode: 'dual', rewriterApiPresetId: 'removed', rewriterApiPresets: [],
+    });
+    const draft = structuredClone(source);
+    ctx.generateRaw = () => assert.fail('unexpected critic request');
+    await ctx.onRewrite();
+    await finishRewrite(ctx);
+    assert.match(ctx.getView().status, /重写模型配置异常/);
+    assert.deepEqual(source, draft);
+    assert.equal(states.length, 0);
+});
 
 async function rewriteThirdPage(t, tt = true) {
     const host = setupRewrite(t, { auto: false }, { tt });

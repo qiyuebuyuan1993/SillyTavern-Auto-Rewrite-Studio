@@ -2,7 +2,8 @@ import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
 import { CONNECT_API_MAP } from '../../../slash-commands.js';
 import { getChatCompletionModel, model_list, proxies, settingsToUpdate } from '../../../openai.js';
-import { fetchAuxCustomModels, normalizeBaseUrl } from './src/aux-api.js';
+import { fetchAuxCustomModels, customConnectionFields } from './src/aux-api.js';
+import { validateRewriterCustomConfig } from './src/rewriter-custom-routing.js';
 
 // Only connection fields are borrowed. Prompts, post-processing, tools, regex,
 // sampling and the selected writing preset remain owned by the current chat.
@@ -50,13 +51,9 @@ export async function ttAgentRequiresTransportRewrite(host = globalThis.__TAURIT
 
 function independentBaseUrl(preset) {
     if (!preset) throw new Error('所选重写 API 预设已删除，请重新选择');
-    const url = normalizeBaseUrl(preset.url);
-    let parsed;
-    try { parsed = new URL(url); } catch {}
-    if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-        throw new Error('请填写有效的 HTTP 或 HTTPS API Base URL');
-    }
-    return url;
+    const check = validateRewriterCustomConfig(preset, { requireModel: false });
+    if (!check.ok) throw new Error(check.error);
+    return check.normalizedUrl;
 }
 
 export function createModelRouting() {
@@ -188,6 +185,9 @@ export function createModelRouting() {
                 canFetch = true;
                 if (ctx.mainApi !== 'openai') error = '使用重写 API 预设需要将主对话设为聊天补全';
                 else if (!model) error = '请填写插件 API 预设的重写模型';
+                else if (!ctx.eventTypes?.CHAT_COMPLETION_SETTINGS_READY || !ctx.eventSource?.makeLast) {
+                    error = '当前酒馆的聊天补全接口不支持重写 API 预设';
+                }
             } catch (err) { error = err.message; }
             return { profiles: available, models, label, model, source: 'openai', error, canFetch,
                 supported: ctx.mainApi === 'openai', catalogLoaded: independentCatalogs.has(preset),
@@ -196,6 +196,10 @@ export function createModelRouting() {
         }
         try {
             const target = targetFor(selection);
+            if (selection.profileId || selection.model?.trim()) {
+                if (ctx.mainApi !== 'openai') throw new Error('选择重写模型需要使用聊天补全 API');
+                if (!target.model) throw new Error('请为所选 API 配置填写模型型号');
+            }
             return { profiles: available, models: suggestions(target), source: target.source,
                 label: target.label, model: target.model,
                 mainProfiles, mainProfileId, mainSource, mainModel, mainModels,
@@ -248,7 +252,7 @@ export function createModelRouting() {
         if (selection.rewriterApiPresetId) {
             const preset = independentPreset(selection);
             const url = independentBaseUrl(preset);
-            const models = await fetchAuxCustomModels({ url, key: preset.key?.trim() });
+            const models = await fetchAuxCustomModels({ url, key: preset.key, signal });
             independentCatalogs.set(preset, models);
             return models.map(id => ({ id, label: id }));
         }
@@ -276,10 +280,11 @@ export function createModelRouting() {
     function acquire(selection, acceptsRequest) {
         if (selection.rewriterApiPresetId) {
             const preset = independentPreset(selection);
-            const url = independentBaseUrl(preset);
-            const model = preset.model?.trim();
-            if (!model) throw new Error('请填写插件 API 预设的重写模型');
-            const key = preset.key?.trim() || '';
+            if (!preset) throw new Error('所选重写 API 预设已删除，请重新选择');
+            const check = validateRewriterCustomConfig(preset);
+            if (!check.ok) throw new Error(check.error);
+            const { model, reasoningEffort } = check;
+            const connection = customConnectionFields({ ...preset, reasoningEffort });
             const ctx = getContext();
             const event = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
             if (ctx.mainApi !== 'openai' || !event) throw new Error('当前酒馆的聊天补全接口不支持重写 API 预设');
@@ -288,13 +293,18 @@ export function createModelRouting() {
                 if (!data || !acceptsRequest(data)) return;
                 // Use the same request-local proxy fields as the independent critic API.
                 // Do not let the main connection's custom headers or overrides follow it.
-                delete data.secret_id;
+                delete data.reverse_proxy;
+                delete data.proxy_password;
                 delete data.custom_url;
                 delete data.custom_include_headers;
                 delete data.custom_include_body;
                 delete data.custom_exclude_body;
                 delete data.custom_api_format;
-                Object.assign(data, { chat_completion_source: 'openai', reverse_proxy: url, proxy_password: key, model });
+                Object.assign(data, connection, { model });
+                if (reasoningEffort) {
+                    data.reasoning_effort = reasoningEffort;
+                    data[Symbol.for('st.auto-rewrite.custom-stream')] = true;
+                }
                 applied = true;
             };
             ctx.eventSource.makeLast(event, routeRequest);
@@ -333,17 +343,18 @@ export function createModelRouting() {
         if (event) ctx.eventSource.on(event, injectSecret);
         active = { before };
         let released = false;
-        return { label: `${target.label} / ${target.model}`, release() {
+        return { label: `${target.label} / ${target.model}`, release({ skipRestore = false } = {}) {
             if (released) return;
             released = true;
             if (event) ctx.eventSource.removeListener(event, injectSecret);
+            active = null;
+            if (skipRestore) return;
             // Preserve fields explicitly changed by the user while generation ran.
             for (const [field, value] of applied) {
                 if (JSON.stringify(live[field]) !== JSON.stringify(value)) continue;
                 if (Object.hasOwn(before, field)) live[field] = before[field];
                 else delete live[field];
             }
-            active = null;
             // Also repair any normal settings autosave that happened mid-generation.
             getContext().saveSettingsDebounced();
         } };

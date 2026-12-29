@@ -240,10 +240,40 @@ export async function readSseStream(resp, onChunk) {
     return out.trim();
 }
 
-export function buildCustomProxyBody(customApi, messages, stream) {
+function sanitizeApiKey(raw) {
+    return String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+}
+
+function assertValidHttpUrl(url, label = 'API Base URL') {
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch {
+        throw new AuxApiError(`${label} 格式无效，请以 http:// 或 https:// 开头`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new AuxApiError(`${label} 格式无效，请以 http:// 或 https:// 开头`);
+    }
+}
+
+export function customConnectionFields(customApi) {
     const reverseProxy = normalizeBaseUrl(customApi.url);
     const effort = String(customApi.reasoningEffort || '').trim();
-    const apiKey = String(customApi.key || '').trim();
+    const apiKey = sanitizeApiKey(customApi.key);
+    if (effort) {
+        const fields = {
+            chat_completion_source: 'custom',
+            custom_url: reverseProxy,
+            secret_id: '__arw_no_secret__',
+            custom_include_body: JSON.stringify({ reasoning_effort: effort }),
+        };
+        if (apiKey) fields.custom_include_headers = JSON.stringify({ Authorization: `Bearer ${apiKey}` });
+        return fields;
+    }
+    return { chat_completion_source: 'openai', reverse_proxy: reverseProxy, proxy_password: apiKey, secret_id: '__arw_no_secret__' };
+}
+
+export function buildCustomProxyBody(customApi, messages, stream) {
     const hasTemp = customApi.temperature !== '' && customApi.temperature != null && Number.isFinite(Number(customApi.temperature));
     const maxTokNum = customApi.maxTokens !== '' && customApi.maxTokens != null ? Number(customApi.maxTokens) : NaN;
     const common = {
@@ -257,32 +287,14 @@ export function buildCustomProxyBody(customApi, messages, stream) {
         common.tool_choice = 'none';
     }
 
-    let body;
-    if (effort) {
-        body = {
-            chat_completion_source: 'custom',
-            custom_url: reverseProxy,
-            custom_include_body: JSON.stringify({ reasoning_effort: effort }),
-            ...common,
-        };
-        if (apiKey) {
-            body.custom_include_headers = JSON.stringify({ Authorization: `Bearer ${apiKey}` });
-        }
-    } else {
-        body = {
-            chat_completion_source: 'openai',
-            reverse_proxy: reverseProxy,
-            proxy_password: customApi.key || '',
-            ...common,
-        };
-    }
+    const body = { ...customConnectionFields(customApi), ...common };
 
     const excludeList = Array.isArray(customApi.excludeParams)
         ? customApi.excludeParams
         : String(customApi.excludeParams || '').split(/[,，\s]+/);
     for (const key of excludeList) {
         const k = String(key || '').trim();
-        if (k && !['chat_completion_source', 'reverse_proxy', 'custom_url', 'messages', 'model'].includes(k)) {
+        if (k && !['chat_completion_source', 'reverse_proxy', 'custom_url', 'secret_id', 'messages', 'model'].includes(k)) {
             delete body[k];
         }
     }
@@ -301,7 +313,8 @@ async function fetchModelsAtBaseUrl(ctx, baseUrl, key, signal) {
         body: JSON.stringify({
             chat_completion_source: 'openai',
             reverse_proxy: baseUrl,
-            proxy_password: key || '',
+            proxy_password: sanitizeApiKey(key),
+            secret_id: '__arw_no_secret__',
         }),
         signal,
     });
@@ -319,13 +332,14 @@ async function fetchModelsAtBaseUrl(ctx, baseUrl, key, signal) {
     return extractModelIdsFromResponse(data);
 }
 
-export async function fetchAuxCustomModels({ url, key, timeoutSec = 30 } = {}) {
+export async function fetchAuxCustomModels({ url, key, timeoutSec = 30, signal: externalSignal } = {}) {
     const ctx = getContext?.();
     if (!ctx) throw new AuxApiError('SillyTavern 上下文尚未就绪');
     const baseUrl = normalizeBaseUrl(url);
     if (!baseUrl) throw new AuxApiError('请先填写 API Base URL 再拉取模型列表');
+    assertValidHttpUrl(baseUrl, 'API Base URL');
 
-    return withTimeout(timeoutSec, undefined, '拉取模型列表', async signal => {
+    return withTimeout(timeoutSec, externalSignal, '拉取模型列表', async signal => {
         try {
             const models = await fetchModelsAtBaseUrl(ctx, baseUrl, key, signal);
             if (models.length) return models;
@@ -341,6 +355,7 @@ export async function fetchAuxCustomModels({ url, key, timeoutSec = 30 } = {}) {
                 if (alt !== baseUrl) {
                     const altModels = await fetchModelsAtBaseUrl(ctx, alt, key, signal);
                     if (altModels.length) return altModels;
+                    throw new AuxApiError('接口连通但未返回模型，请确认支持 /models 或手动填写模型名');
                 }
             }
             throw err;
@@ -388,6 +403,7 @@ async function callViaCustomOpenAi(ctx, config, messages, { signal, onChunk, lab
     if (!reverseProxy || !String(customApi.model || '').trim()) {
         throw new AuxApiError('独立 API 配置不完整，请填写 API Base URL 和模型名称');
     }
+    assertValidHttpUrl(reverseProxy, '独立 API Base URL');
 
     const stream = Boolean(customApi.stream);
     const body = buildCustomProxyBody({
@@ -492,13 +508,13 @@ export async function requestAuxCompletion(config, messages, { signal, onChunk, 
     }));
 }
 
-export async function testAuxConnection(config, label = '连通测试') {
+export async function testAuxConnection(config, label = '连通测试', signal) {
     const testMessages = [
         { role: 'system', content: '你是连接测试助手，请只回复 OK 两个字母。' },
         { role: 'user', content: 'ping' },
     ];
     const startedAt = Date.now();
-    const reply = await requestAuxCompletion(config, testMessages, { label });
+    const reply = await requestAuxCompletion(config, testMessages, { label, signal });
     return {
         ok: true,
         elapsedMs: Date.now() - startedAt,

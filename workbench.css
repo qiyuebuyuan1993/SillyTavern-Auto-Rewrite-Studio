@@ -297,6 +297,10 @@ svg {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.rw-root[data-exp="easy"] .rw-rewriter-custom-row2 {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .rw-dot {
   width: 7px;
   height: 7px;

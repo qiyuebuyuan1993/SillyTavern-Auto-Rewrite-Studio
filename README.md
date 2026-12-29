@@ -1,5 +1,14 @@
 # SillyTavern Auto Rewrite Studio（正文重写 · 审校工作台）
 
+## TT 联用维护版 5.3.2-tt.1 更新公告（2026-12-29）
+
+本版合入 [Studio 5.3.2](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio/commit/2bd3fb542a20bd97893264ad26f0e9bcd6b4095f)，沿用 [AGPL-3.0](LICENSE) 和现有安装地址。
+
+- 楼层工具栏可展开、折叠为「校」或完全隐藏。升级前已隐藏的会继续隐藏。极简主页和工作台外观设置都能切换。
+- 每套重写 API 可复制审稿连接、测试连通，在高手模式下还能单独选择推理强度。重写请求继续独立使用选定的接口。开始审稿前会检查重写模型和预设。
+- 保留手动与自动删稿的独立开关、异常或不足初稿一半时的保护、初稿恢复和翻页美化。保留原有模型及预设下拉框和 TT 插件联动。
+- 修复切换聊天后旧分析结果回填以及多段草稿解析问题。长聊天日常刷新只检查末楼和有变化的楼层。
+
 ## TT 联用维护版 5.2.3-tt.6 更新公告（2026-12-18）
 
 本版在 [Studio 5.2.3](https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio) 基础上修改，沿用 [AGPL-3.0](LICENSE)。

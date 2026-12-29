@@ -21,7 +21,7 @@ registerHooks({
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
 import { createStudioDiagnostics, describeStudioConfig, describeStudioError, describeStudioStatus, readStudioFloorDiagnostic } from '../src/studio-diagnostics.js';
-import { escapeHtml, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
+import { escapeHtml, normalizeChatBarMode, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
     gatherCriticContext,
@@ -80,11 +80,16 @@ const {
     ensureBuiltinFeedbackPresets,
 } = await import('../src/builtin-prompts.js');
 const {
+    buildPromptOptimizeMessages,
     parseComparisonReport,
     parsePromptOptimization,
     resolveBlindPass,
     combineCrossPassResults,
 } = await import('../src/ai-analyzer.js');
+const {
+    normalizeRewriterCustomApi,
+    validateRewriterCustomConfig,
+} = await import('../src/rewriter-custom-routing.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -257,6 +262,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/mvu-defer.js',
         'src/database-defer.js',
         'src/rewriter-prompt.js',
+        'src/rewriter-custom-routing.js',
         'src/preset-routing.js',
         'src/story-oracle-defer.js',
         'src/diff-engine.js',
@@ -1614,6 +1620,194 @@ test('P2: feedback-library repair & rebindPreset, critic-cache fallback memory, 
     const mdHtml = renderSimpleMarkdown('使用 `*bold*` 标记\n---\n下一段');
     assert.ok(mdHtml.includes('<code>*bold*</code>'));
     assert.ok(mdHtml.includes('<hr />'));
+});
+
+console.log('\n20) v5.3.0 Custom Rewriter Routing & Full-Audit Bug Fix Tests');
+await (async () => {
+    // 20a: normalizeRewriterCustomApi & validateRewriterCustomConfig
+    const norm = normalizeRewriterCustomApi({ url: 'https://api.example.com', key: 'sk-1', model: 'gpt-4o', reasoningEffort: 'invalid' });
+    assert.equal(norm.reasoningEffort, '', 'Invalid reasoningEffort must reset to empty string');
+    assert.equal(validateRewriterCustomConfig({ url: '', model: 'm' }).ok, false, 'Empty URL must fail');
+    assert.equal(validateRewriterCustomConfig({ url: 'ftp://api.example.com', model: 'm' }).ok, false, 'Non-HTTP(S) URL must fail');
+    assert.equal(validateRewriterCustomConfig({ url: 'https://api.example.com', model: '   ' }).ok, false, 'Empty model must fail');
+    const valid = validateRewriterCustomConfig({ url: 'https://api.example.com', key: ' sk-abc ', model: ' gemini-2.5-pro ', reasoningEffort: 'high' });
+    assert.equal(valid.ok, true);
+    assert.equal(valid.normalizedUrl, 'https://api.example.com/v1');
+    assert.equal(valid.model, 'gemini-2.5-pro');
+    assert.equal(valid.apiKey, 'sk-abc');
+    assert.equal(valid.reasoningEffort, 'high');
+
+    // Exercise the actual per-request route without swapping the user's live profile.
+    const settings = { chat_completion_source: 'main', temperature: 0.9 };
+    let listener;
+    globalThis[testContextKey] = {
+        mainApi: 'openai', chatCompletionSettings: settings, extensionSettings: {},
+        eventTypes: { CHAT_COMPLETION_SETTINGS_READY: 'ready' },
+        eventSource: {
+            makeLast(event, cb) { assert.equal(event, 'ready'); listener = cb; },
+            removeListener(event, cb) { assert.equal(listener, cb); listener = null; },
+        },
+    };
+    const oldFetch = globalThis.fetch;
+    try {
+        const route = createModelRouting();
+        route.acquire({}).release();
+        const preset = { id: 'one', url: 'https://custom.test', key: ' sk-rw\r\n ', model: ' o3 ', reasoningEffort: 'low' };
+        const selection = { rewriterApiPresetId: 'one', rewriterApiPresets: [preset] };
+        assert.throws(() => route.acquire({ ...selection, rewriterApiPresetId: 'missing' }), /已删除/);
+        assert.equal(validateRewriterCustomConfig({ ...preset, url: 'https://user:pw@example.test' }).ok, false);
+        for (const key of [' sk-rw\r\n ', '']) {
+            preset.key = key;
+            const lease = route.acquire(selection, data => data.type === 'swipe');
+            const other = { type: 'normal', model: 'untouched' };
+            listener(other);
+            assert.equal(other.model, 'untouched');
+            assert.throws(() => lease.assertApplied(), /没有应用/);
+            const req = { type: 'swipe', secret_id: 'main', proxy_password: 'main', reverse_proxy: 'main',
+                custom_include_headers: 'main', reasoning_effort: 'high', stream: true, temperature: 0.9 };
+            listener(req);
+            lease.assertApplied();
+            assert.equal(req.custom_url, 'https://custom.test/v1');
+            assert.equal(req.custom_include_headers, key ? JSON.stringify({ Authorization: 'Bearer sk-rw' }) : undefined);
+            assert.equal(req.proxy_password, undefined);
+            assert.equal(req.reverse_proxy, undefined);
+            assert.equal(req.secret_id, '__arw_no_secret__');
+            assert.equal(req.model, 'o3');
+            assert.equal(req.stream, true);
+            assert.equal(req.temperature, 0.9);
+            assert.equal(req.reasoning_effort, 'low');
+            assert.equal(req[Symbol.for('st.auto-rewrite.custom-stream')], true);
+            assert.deepEqual(JSON.parse(req.custom_include_body), { reasoning_effort: 'low' });
+            assert.equal(settings.chat_completion_source, 'main');
+            settings.chat_completion_source = 'external';
+            lease.release({ skipRestore: true });
+            assert.equal(settings.chat_completion_source, 'external');
+            assert.equal(listener, null);
+            settings.chat_completion_source = 'main';
+        }
+        let signal;
+        globalThis.fetch = async (url, opts) => {
+            assert.equal(url, '/api/backends/chat-completions/status');
+            signal = opts.signal;
+            return Response.json({ data: [{ id: 'alpha' }, { id: 'beta' }] });
+        };
+        assert.deepEqual((await route.refreshModels(selection)).map(row => row.id), ['alpha', 'beta']);
+        assert.ok(signal instanceof AbortSignal);
+        globalThis.fetch = async (_, opts) => new Promise((resolve, reject) => {
+            signal = opts.signal;
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        const cancel = new AbortController();
+        const pending = route.refreshModels(selection, cancel.signal);
+        cancel.abort();
+        assert.equal(signal.aborted, true);
+        await assert.rejects(pending, /取消/);
+    } finally {
+        globalThis.fetch = oldFetch;
+        delete globalThis[testContextKey];
+    }
+    // 20c: Full-audit bug fixes verification
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+
+    // Bug #1: release order route BEFORE presetRoute in outer finally and disable()
+    const releasePairCount = (idxJs.match(/job\.route\?\.release\(\);\s*\n\s*job\.presetRoute\?\.release\(\);/g) || []).length;
+    assert.ok(releasePairCount >= 3, `Expected route released before presetRoute in inner finally, outer finally, and disable() (found ${releasePairCount})`);
+    assert.ok(!idxJs.includes('job.presetRoute?.release();\n        job.route?.release();'));
+
+    // Bug #2: aux-api isolates secret_id when reasoningEffort switches to custom source
+    const effortBody = buildCustomProxyBody({ url: 'https://api.example.com', key: '', model: 'm', reasoningEffort: 'low' }, [{ role: 'user', content: 'hi' }], false);
+    assert.equal(effortBody.secret_id, '__arw_no_secret__');
+    assert.equal(effortBody.custom_include_headers, undefined);
+
+    // Bug #9: ai-analyzer recognizes rewriter_extra targetKind
+    const optMsgs = buildPromptOptimizeMessages({ targetName: '跳过思维链', targetKind: 'rewriter_extra', currentPrompt: '原文' });
+    assert.ok(optMsgs[1].content.includes('正文重写模型 · 额外注入提示词'));
+
+    // Bug #9: renderRewritePlanMarkdown protects code spans and renders <hr />
+    const planHtml = renderRewritePlanMarkdown('保留 `*literal*` 标签\n---\n下一节');
+    assert.ok(planHtml.includes('<code>*literal*</code>'));
+    assert.ok(planHtml.includes('<hr />'));
+
+    // Bug #3/#4/#5/#6/#7/#8/#10 + UI controls checks
+    assert.ok(idxJs.includes('ui?.onContextChanged?.()'));
+    assert.ok(wbJs.includes('function onContextChanged()'));
+    assert.ok(wbJs.includes('diffState.aiAbort !== ctrl'));
+    assert.ok(wbJs.includes('labState.abort !== ctrl'));
+    assert.ok(wbJs.includes('builtinKey: undefined'));
+    assert.ok(wbJs.includes('function closeDialog({ invokeCancel = false } = {})'));
+    assert.ok(wbJs.includes('critiqueSource?.revision?.criticModel'));
+    assert.ok(wbJs.includes('rw_rewriter_api_preset'));
+    assert.ok(wbJs.includes('rw_rewriter_api_url'));
+    assert.ok(wbJs.includes('rw_rewriter_custom_key_vis'));
+    assert.ok(wbJs.includes('rw_rewriter_refresh_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_copy_critic_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_test_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_api_reasoningEffort'));
+    assert.ok(wbJs.includes('rw_analyzer_key_vis'));
+    assert.ok(wbJs.includes('Boolean(shown?.busy)'));
+    assert.ok(!wbJs.includes('scrollIntoView('));
+
+    console.log('  [PASS] rewriter-custom-routing & all v5.3.0 bug-fix regressions verified');
+    passed++;
+
+    // 20d: v5.3.1 Round-2 deep audit regression tests
+    // - aux-api strips whitespace/newlines from proxy_password
+    const trimmedProxyBody = buildCustomProxyBody({ url: 'https://api.example.com', key: '  sk-clean\n ', model: 'm' }, [{ role: 'user', content: 'hi' }], false);
+    assert.equal(trimmedProxyBody.proxy_password, 'sk-clean');
+
+    // - ai-analyzer parses Markdown-bold scores like **8.5**/10
+    const boldVerdict = parseComparisonReport('<verdict>\nwinner: **甲**\nscore_a: **8.5**/10\nscore_b: `7.2`\n</verdict>\n说明');
+    assert.equal(boldVerdict.verdict.winner, 'A');
+    assert.equal(boldVerdict.verdict.scoreA, 8.5);
+    assert.equal(boldVerdict.verdict.scoreB, 7.2);
+
+    // - diff-engine strips multiple malformed <pre>...<pre> blocks
+    const multiBadPre = extractProse('<pre>笔记一<pre>第一段正文。<pre>笔记二<pre>第二段正文。', { stripAnalysis: true });
+    assert.equal(multiBadPre.prose, '第一段正文。第二段正文。');
+
+    // - index.js preflight validation & timer tracking + workbench-ui v5.3.1 guards
+    const idxJs2 = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const wbJs2 = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+    assert.ok(idxJs2.includes('const needsModelRoute = Boolean(cfg.rewriterApiPresetId)'));
+    assert.ok(idxJs2.includes('scheduleDeferredTask('));
+    assert.ok(idxJs2.includes('clearDeferredTimers()'));
+    assert.ok(idxJs2.includes('skipRestore: type === events.CONNECTION_PROFILE_LOADED'));
+    assert.ok(wbJs2.includes('maxTokens: 1024'));
+    assert.ok(wbJs2.includes('validateRewriterCustomConfig(preset)'));
+    assert.ok(!wbJs2.includes('diffState.lastDiff || computeTextDiff'));
+
+    console.log('  [PASS] v5.3.1 deep-audit fixes (preflight, reasoning_effort, external profile switch, key trim, bold scores)');
+    passed++;
+})();
+
+console.log('\n21) v5.3.2 Chat Bottom Bar Collapse / Hide Tests');
+test('chatBarMode normalizes safely and UI/CSS/index contracts hold for expanded/collapsed/hidden', () => {
+    assert.equal(normalizeChatBarMode('expanded'), 'expanded');
+    assert.equal(normalizeChatBarMode('collapsed'), 'collapsed');
+    assert.equal(normalizeChatBarMode('hidden'), 'hidden');
+    assert.equal(normalizeChatBarMode(undefined), 'expanded');
+    assert.equal(normalizeChatBarMode('unknown'), 'expanded');
+
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const css = fs.readFileSync(path.join(rootDir, 'style.css'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+
+    assert.ok(idxJs.includes("chatBarMode: target.ui.showMessageBar === false ? 'hidden' : 'expanded'"));
+    assert.ok(idxJs.includes('normalizeChatBarMode(target.ui.chatBarMode)'));
+
+    assert.ok(css.includes('.auto-rewrite-footer.is-collapsed'));
+    assert.ok(css.includes('.auto-rewrite-collapsed-row[hidden]'));
+    assert.ok(css.includes('.auto-rewrite-collapse-pill'));
+    assert.ok(css.includes('.auto-rewrite-collapse-btn'));
+
+    assert.ok(wbJs.includes('id="rw_ui_chat_bar_mode"'));
+    assert.ok(wbJs.includes('id="rw_easy_chat_bar_mode"'));
+    assert.ok(wbJs.includes('data-bar-expand'));
+    assert.ok(wbJs.includes('data-bar-collapse'));
+    assert.ok(wbJs.includes("if (barMode === 'hidden')"));
+    assert.ok(wbJs.includes("v.stage === 'critique' || barMode === 'hidden'"));
+    assert.ok(!wbJs.includes('scrollIntoView('));
 });
 
 console.log(`\nAll ${passed} tests passed!`);

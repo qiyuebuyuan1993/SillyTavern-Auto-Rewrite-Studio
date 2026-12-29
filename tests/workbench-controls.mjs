@@ -13,7 +13,7 @@ const files = new Map([
         + '<div id="extensionsMenu"></div><div id="chat"><div class="mes" mesid="1"><div class="mes_block"></div></div></div>'],
     ['/extensions.js', 'export const getContext = () => ({ extensionSettings: {}, chat: [] });'],
 ]);
-for (const path of ['style.css', 'workbench.css', 'feedback-library.js', 'src/workbench-ui.js', 'src/aux-api.js',
+for (const path of ['style.css', 'workbench.css', 'feedback-library.js', 'src/workbench-ui.js', 'src/aux-api.js', 'src/rewriter-custom-routing.js',
     'src/diff-engine.js', 'src/ai-analyzer.js', 'src/ui-helpers.js', 'src/updater.js', 'src/critic-engine.js', 'src/rewriter-prompt.js']) {
     files.set('/' + path, await readFile(new URL('../' + path, import.meta.url)));
 }
@@ -25,9 +25,14 @@ async function check(mobile) {
     });
     page.setDefaultTimeout(4000);
     const errors = [];
+    const probes = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => {
         const url = new URL(route.request().url());
+        if (url.origin === origin && url.pathname === '/api/backends/chat-completions/generate') {
+            probes.push(route.request().postDataJSON());
+            return route.fulfill({ json: { choices: [{ message: { content: 'OK' } }] } });
+        }
         if (url.origin !== origin || !files.has(url.pathname)) return route.abort();
         const contentType = url.pathname === '/' ? 'text/html' : url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript';
         return route.fulfill({ contentType, body: files.get(url.pathname) });
@@ -97,6 +102,29 @@ async function check(mobile) {
     assert.equal(await input.inputValue(), 'other');
     await api.selectOption('a');
     assert.equal(await model.inputValue(), 'custom');
+    await page.evaluate(() => {
+        cfg.critic.customApi = { url: 'https://fixture.invalid', key: 'test-only' };
+        cfg.ui.experienceMode = 'pro';
+        ui.sync();
+    });
+    await page.locator('#rw_rewriter_copy_critic_btn').click();
+    await page.locator('#rw_rewriter_api_reasoningEffort').selectOption('high');
+    await page.locator('#rw_rewriter_test_btn').click();
+    await page.waitForFunction(() => !document.querySelector('#starw-workbench-host').shadowRoot.querySelector('#rw_rewriter_test_btn').disabled);
+    assert.equal(probes.length, 1);
+    assert.equal(probes[0].custom_url, 'https://fixture.invalid/v1');
+    assert.equal(probes[0].model, 'custom');
+    assert.equal(probes[0].max_tokens, 1024);
+    assert.equal(JSON.parse(probes[0].custom_include_body).reasoning_effort, 'high');
+    await page.locator('#rw_rewriter_custom_key_vis').click();
+    assert.equal(await page.locator('#rw_rewriter_api_key').getAttribute('type'), 'text');
+    await api.selectOption('b');
+    assert.equal(await page.locator('#rw_rewriter_api_key').getAttribute('type'), 'password');
+    assert.equal(await page.locator('#rw_rewriter_api_key').inputValue(), '');
+    assert.equal(await page.locator('#rw_rewriter_api_reasoningEffort').inputValue(), '');
+    await api.selectOption('a');
+    assert.equal(await page.locator('#rw_rewriter_api_reasoningEffort').inputValue(), 'high');
+    await page.evaluate(() => { cfg.ui.experienceMode = 'easy'; ui.sync(); });
     await preset.selectOption('Other');
     assert.equal(await page.evaluate(() => cfg.rewriterPreset), 'Other');
     await preset.selectOption('');
@@ -115,7 +143,7 @@ async function check(mobile) {
     assert.equal(await easy.locator('img').count(), 0);
     assert.deepEqual(await page.evaluate(() => restored), ['easy']);
     await toggle('rw_easy_remove_manual_draft');
-    await toggle('rw_easy_show_message_bar');
+    await page.locator('#rw_easy_chat_bar_mode').selectOption('hidden');
     await page.locator('[data-exp-mode="pro"]').click();
     await page.evaluate(() => { ui.sync(); ui.refresh(); });
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
@@ -124,7 +152,7 @@ async function check(mobile) {
     assert.equal(await page.locator('#rw_remove_manual_draft').isChecked(), true);
     assert.equal(await page.locator('#rw_show_message_bar').isChecked(), false);
     await toggle('rw_show_message_bar');
-    assert.equal(await bar.count(), 1);
+    await bar.waitFor({ state: 'attached' });
     assert.equal(await page.evaluate(() => cfg.auto), true);
     await page.evaluate(() => ui.openWorkbench('history'));
     const history = page.locator('#rw_hist_list');
@@ -136,6 +164,10 @@ async function check(mobile) {
     assert.equal(await history.locator('[data-goto-diff]').count(), 1);
     assert.equal(await history.locator('[data-goto-diff]').getAttribute('data-orig'), '0');
     await page.evaluate(() => ui.closeWorkbench());
+    await bar.locator('[data-bar-collapse]').click();
+    await bar.locator('[data-bar-expand]').waitFor({ state: 'visible' });
+    assert.equal(await page.evaluate(() => cfg.ui.chatBarMode), 'collapsed');
+    await bar.locator('[data-bar-expand]').click();
     await bar.locator('[data-restore-draft]').click();
     assert.deepEqual(await page.evaluate(() => restored), ['easy', 'history', 'bar']);
     await bar.locator('[data-restore-draft]').waitFor({ state: 'hidden' });

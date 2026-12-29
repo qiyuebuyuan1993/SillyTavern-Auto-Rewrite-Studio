@@ -4,6 +4,13 @@ export function normalizeExperienceMode(mode) {
     return mode === 'easy' ? 'easy' : 'pro';
 }
 
+export const CHAT_BAR_MODES = ['expanded', 'collapsed', 'hidden'];
+
+export function normalizeChatBarMode(mode) {
+    if (mode === 'collapsed' || mode === 'hidden') return mode;
+    return 'expanded';
+}
+
 export function escapeHtml(str) {
     return String(str ?? '')
         .replace(/&/g, '&amp;')
@@ -144,15 +151,27 @@ export function renderRewritePlanMarkdown(src) {
         if (inQuote) { out.push('</blockquote>'); inQuote = false; }
     };
 
-    const inline = raw => escapeHtml(raw)
-        .replace(/`([^`]+)`/g, (_, g) => `<code>${g}</code>`)
-        .replace(/\*\*(.+?)\*\*/g, (_, g) => `<strong>${g}</strong>`)
-        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, (_, pre, g) => `${pre}<em>${g}</em>`);
+    const inline = raw => {
+        const codes = [];
+        let s = escapeHtml(raw).replace(/`([^`]+)`/g, (_, code) => {
+            const idx = codes.length;
+            codes.push(`<code>${code}</code>`);
+            return `\u0000CODE${idx}\u0000`;
+        });
+        s = s.replace(/\*\*(.+?)\*\*/g, (_, g) => `<strong>${g}</strong>`);
+        s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, (_, pre, g) => `${pre}<em>${g}</em>`);
+        return s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
+    };
 
     for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line) {
             closeLists();
+            continue;
+        }
+        if (/^-{3,}$/.test(line)) {
+            closeLists();
+            out.push('<hr />');
             continue;
         }
         if (/^#{1,3}\s+/.test(line)) {

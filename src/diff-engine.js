@@ -35,9 +35,10 @@ export function extractProse(rawText, { stripAnalysis = true, fallbackToRaw = tr
     }
 
     // Handle the legacy <pre>...<pre> double opening tag quirk if still present
-    const malformedPre = working.match(/<pre\b[^>]*>([\s\S]*?)<pre\b[^>]*>/i);
-    if (malformedPre && !/<\/pre>/i.test(malformedPre[0])) {
-        notes.push(malformedPre[1].trim());
+    let malformedPre;
+    while ((malformedPre = working.match(/<pre\b[^>]*>([\s\S]*?)<pre\b[^>]*>/i)) !== null && !/<\/pre>/i.test(malformedPre[0])) {
+        const inner = malformedPre[1].trim();
+        if (inner) notes.push(inner);
         working = working.replace(malformedPre[0], '');
     }
 
